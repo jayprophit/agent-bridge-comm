@@ -85,7 +85,8 @@ class CommService:
     def __init__(self, db_path: str = ":memory:", *, secret: str | None = None,
                  keys: dict[str, str] | None = None, active_key_id: str | None = None,
                  max_attempts: int = 3, clock: Callable[[], float] | None = None,
-                 max_queue: int = 10_000, lease_seconds: float = 30.0):
+                 max_queue: int = 10_000, lease_seconds: float = 30.0,
+                 crypto=None, require_encryption: bool = False):
         if type(max_attempts) is not int or not (1 <= max_attempts <= 100):
             raise ServiceError("invalid max_attempts")
         if type(max_queue) is not int or max_queue <= 0:
@@ -94,6 +95,9 @@ class CommService:
             raise ServiceError("invalid lease_seconds")
         self.max_queue = max_queue
         self.lease_seconds = float(lease_seconds)
+        if require_encryption and crypto is None:
+            raise ServiceError("ENCRYPTION_REQUIRED_BUT_NO_PROVIDER")
+        self.crypto = crypto
         self.db_path = db_path
         self.max_attempts = max_attempts
         self.clock = clock or (lambda: time.time())
@@ -132,7 +136,8 @@ class CommService:
             created_at REAL NOT NULL, updated_at REAL NOT NULL)""")
         cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(messages)")}
         for name, decl in (("key_id", "TEXT"), ("expires_at", "REAL"),
-                           ("lease_owner", "TEXT"), ("lease_until", "REAL")):
+                           ("lease_owner", "TEXT"), ("lease_until", "REAL"),
+                           ("payload_enc", "TEXT")):
             if name not in cols:
                 self._conn.execute(f"ALTER TABLE messages ADD COLUMN {name} {decl}")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_inbox ON messages(recipient, sequence)")
@@ -262,7 +267,18 @@ class CommService:
 
     def _row(self, r: sqlite3.Row) -> dict[str, Any]:
         out = dict(r)
-        out["payload"] = json.loads(out["payload"])
+        enc = out.get("payload_enc")
+        if enc:
+            if self.crypto is None:
+                raise ServiceError("DECRYPT_FAILED_NO_PROVIDER")
+            try:
+                env = json.loads(enc)
+                aad = canonical([out["sender"], out["recipient"], out["act"], out["message_id"]]).encode("utf-8")
+                out["payload"] = json.loads(self.crypto.decrypt(env, aad=aad).decode("utf-8"))
+            except Exception as e:
+                raise ServiceError("DECRYPT_FAILED: " + str(e)[:60])
+        else:
+            out["payload"] = json.loads(out["payload"])
         return out
 
     def verify(self, row: dict[str, Any]) -> bool:
@@ -382,12 +398,23 @@ class CommService:
                     return {"ok": False, "duplicate": False, "error": "CONFLICT_REPLAY",
                             "message_id": existing["message_id"]}
                 sig = self._sign(body)
+                stored_payload = ptext
+                payload_enc = None
+                if self.crypto is not None:
+                    aad = canonical([sender, recipient, act, message_id]).encode("utf-8")
+                    try:
+                        enc = self.crypto.encrypt(ptext.encode("utf-8"), aad=aad)
+                    except Exception as e:
+                        self._conn.execute("ROLLBACK")
+                        raise ServiceError("ENCRYPTION_FAILED: " + str(e)[:60])
+                    payload_enc = canonical(enc)
+                    stored_payload = "null"
                 self._conn.execute(
-                    """INSERT INTO messages(message_id,dedupe_key,sender,recipient,act,payload,
+                    """INSERT INTO messages(message_id,dedupe_key,sender,recipient,act,payload,payload_enc,
                        payload_digest,signature,key_id,correlation_id,reply_to,status,expires_at,created_at,updated_at)
-                       VALUES(?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?)""",
-                    (message_id, dedupe_key, sender, recipient, act, ptext, pdigest, sig,
-                     self.active_key_id, correlation_id, reply_to, expires_at, now, now))
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?)""",
+                    (message_id, dedupe_key, sender, recipient, act, stored_payload, payload_enc,
+                     pdigest, sig, self.active_key_id, correlation_id, reply_to, expires_at, now, now))
                 self._audit_tx("message_queued", {"message_id": message_id, "sender": sender,
                                                   "recipient": recipient, "act": act})
                 self._conn.execute("COMMIT")
@@ -680,7 +707,7 @@ class CommService:
                 "oldest_pending_age_s": None if oldest is None else round(max(0.0, now - oldest), 3),
                 "signing": "hmac-sha256" if self.keys else "disabled",
                 "key_id": self.active_key_id,
-                "encryption": "not_implemented_stdlib",
+                "encryption": ("vetted_crypto_available" if self.crypto is not None else "not_implemented_stdlib"),
                 "schema_version": self._conn.execute("SELECT version FROM schema_version LIMIT 1").fetchone()["version"],
                 "audit": self.verify_audit()}
 

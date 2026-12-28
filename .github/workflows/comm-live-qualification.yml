@@ -1,0 +1,44 @@
+name: Comm live qualification
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: comm-live-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  live-qualification:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test dependencies (free public runners)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install cryptography playwright
+          python -m playwright install --with-deps chromium
+      - name: Unit, security, recovery and crypto tests
+        run: |
+          mkdir -p evidence
+          python -m unittest test_queue_audit test_queue_audit_v2 test_comm_service test_comm_http test_comm_security test_comm_recovery test_comm_crypto 2>&1 | tee evidence/unittest.log
+      - name: Live HTTPS server, recovery and browser qualification
+        run: |
+          python qualification/run_live_qualification.py 2>&1 | tee evidence/live_qualification.log
+      - name: Upload qualification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: comm-live-qualification-evidence
+          path: |
+            evidence/
+          if-no-files-found: warn
+          retention-days: 14

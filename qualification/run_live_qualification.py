@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""Live HTTPS qualification of the real comm_http server process.
+
+Starts the actual server with temporary TLS certs, tests verified HTTPS,
+hostname/cert rejection, authentication, duplicate/conflict, concurrency,
+server termination + restart persistence, and (on CI) the browser dashboard.
+"""
+import concurrent.futures, json, os, signal, socket, ssl, subprocess, sys, tempfile, time, urllib.error, urllib.request
+from datetime import datetime, timedelta, timezone
+
+results = []
+def check(name, ok, detail=""):
+    results.append({"check": name, "ok": bool(ok), "detail": str(detail)[:300]})
+    print(("PASS " if ok else "FAIL ") + name + (" | " + str(detail)[:180] if detail else ""), flush=True)
+
+def make_certs(dirpath):
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+    import ipaddress
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+            .public_key(key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(datetime.now(timezone.utc) - timedelta(minutes=5))
+            .not_valid_after(datetime.now(timezone.utc) + timedelta(days=1))
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost")]), critical=False)
+            .sign(key, hashes.SHA256()))
+    cert_path = os.path.join(dirpath, "server.crt"); key_path = os.path.join(dirpath, "server.key")
+    with open(cert_path, "wb") as f: f.write(cert.public_bytes(serialization.Encoding.PEM))
+    with open(key_path, "wb") as f: f.write(key.private_bytes(serialization.Encoding.PEM,
+        serialization.PrivateFormat.TraditionalOpenSSL, serialization.NoEncryption()))
+    return cert_path, key_path
+
+def free_port():
+    s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
+
+def call(url, method="GET", body=None, token=None, context=None, timeout=10):
+    data = None if body is None else json.dumps(body).encode()
+    headers = {"Content-Type": "application/json"}
+    if token: headers["Authorization"] = "Bearer " + token
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=context) as r:
+            return r.status, json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        try: payload = json.loads(e.read().decode())
+        except Exception: payload = {}
+        return e.code, payload
+
+def start_server(port, db, cert, key, token, secret):
+    env = dict(os.environ, COMM_API_TOKEN=token, COMM_SIGNING_SECRET=secret)
+    p = subprocess.Popen([sys.executable, "comm_http.py", "--db", db, "--host", "127.0.0.1",
+                          "--port", str(port), "--web", "web", "--tls-cert", cert, "--tls-key", key,
+                          "--rate-limit", "500"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    return p
+
+def wait_ready(url, context, timeout=20):
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            st, _ = call(url + "/api/health", context=context, timeout=2)
+            if st == 200: return True
+        except Exception:
+            time.sleep(0.4)
+    return False
+
+def main():
+    if os.environ.get("QUAL_SKIP_BROWSER") == "1":
+        pass
+    os.makedirs("evidence", exist_ok=True)
+    token = "run-token-" + os.urandom(8).hex()
+    secret = "signing-secret-" + os.urandom(8).hex()
+    with tempfile.TemporaryDirectory() as td:
+        cert, key = make_certs(td)
+        db = os.path.join(td, "live.sqlite3")
+        port = free_port()
+        base = f"https://localhost:{port}"
+        ctx = ssl.create_default_context(cafile=cert)
+        proc = start_server(port, db, cert, key, token, secret)
+        try:
+            ready = wait_ready(base, ctx)
+            check("server_started_https", ready)
+            if not ready:
+                raise RuntimeError("server did not become ready")
+            st, data = call(base + "/api/health", context=ctx)
+            check("https_health_verified_cert", st == 200 and data.get("ok"), data)
+            # invalid CA rejected
+            try:
+                call(base + "/api/health", context=ssl.create_default_context())
+                check("untrusted_certificate_rejected", False, "accepted untrusted cert")
+            except Exception as e:
+                check("untrusted_certificate_rejected", "CERTIFICATE_VERIFY_FAILED" in str(e) or "certificate" in str(e).lower(), repr(e)[:160])
+            # hostname mismatch rejected (cert only valid for localhost)
+            try:
+                call(f"https://127.0.0.1:{port}/api/health", context=ctx)
+                check("hostname_mismatch_rejected", False, "accepted IP hostname")
+            except Exception as e:
+                check("hostname_mismatch_rejected", "hostname" in str(e).lower() or "ip address" in str(e).lower(), repr(e)[:160])
+            # auth
+            st, _ = call(base + "/api/messages", "POST", {"sender": "pi", "recipient": "kai", "act": "REPORT", "payload": {}}, context=ctx)
+            check("unauthenticated_write_rejected", st == 401, st)
+            msg = {"sender": "pi", "recipient": "kai", "act": "REPORT", "payload": {"cycle": 1}, "message_id": "live-1"}
+            st, d1 = call(base + "/api/messages", "POST", msg, token=token, context=ctx)
+            check("authenticated_send", st == 201 and d1.get("ok"), d1)
+            st, d2 = call(base + "/api/messages", "POST", msg, token=token, context=ctx)
+            check("duplicate_idempotent", st == 200 and d2.get("duplicate"), d2)
+            st, d3 = call(base + "/api/messages", "POST", dict(msg, payload={"cycle": 2}), token=token, context=ctx)
+            check("replay_conflict_rejected", st == 409 and d3.get("error") == "CONFLICT_REPLAY", d3)
+            st, inbox = call(base + "/api/inbox?recipient=kai", token=token, context=ctx)
+            check("inbox_lists_message", st == 200 and len(inbox.get("messages", [])) == 1, inbox.get("count"))
+            st, _ = call(base + "/api/message/live-1/ack", "POST", {"recipient": "kai"}, token=token, context=ctx)
+            check("acknowledge", st == 200, st)
+            # concurrency
+            def send_one(i):
+                return call(base + "/api/messages", "POST",
+                            {"sender": "pi", "recipient": "kai", "act": "INFORM", "payload": {"n": i}}, token=token, context=ctx)[0]
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+                statuses = list(ex.map(send_one, range(16)))
+            check("concurrent_http_clients", all(s == 201 for s in statuses), statuses)
+            # browser automation
+            if os.environ.get("QUAL_SKIP_BROWSER") == "1":
+                check("browser_dashboard", False, "skipped by QUAL_SKIP_BROWSER")
+            else:
+                env = dict(os.environ, QUAL_URL=base, QUAL_TOKEN=token)
+                br = subprocess.run([sys.executable, "qualification/browser_check.py"], env=env,
+                                    capture_output=True, text=True, timeout=180)
+                try: bdata = json.loads(br.stdout.strip().splitlines()[-1] if br.stdout.strip() else "{}")
+                except Exception: bdata = {"stdout": br.stdout[-300:], "stderr": br.stderr[-300:]}
+                if "{" in br.stdout:
+                    try: bdata = json.loads(br.stdout[br.stdout.index("{"):])
+                    except Exception: pass
+                with open("evidence/browser.json", "w") as f: json.dump(bdata, f, indent=1)
+                check("browser_dashboard", br.returncode == 0 and bool(bdata.get("ok")), bdata)
+            # process termination + restart persistence
+            proc.terminate()
+            try: proc.wait(timeout=10)
+            except subprocess.TimeoutExpired: proc.kill(); proc.wait()
+            proc2 = start_server(port, db, cert, key, token, secret)
+            try:
+                check("server_restart_ready", wait_ready(base, ctx))
+                st, row = call(base + "/api/message/live-1", token=token, context=ctx)
+                check("persistence_after_restart", st == 200 and row.get("message", {}).get("message_id") == "live-1", row.get("message", {}).get("status"))
+                check("signature_valid_after_restart", row.get("signature_valid") is True, row.get("signature_valid"))
+                st, sync = call(base + "/api/inbox?recipient=kai", token=token, context=ctx)
+                check("inbox_survives_restart", st == 200 and len(sync.get("messages", [])) >= 16, len(sync.get("messages", [])))
+            finally:
+                proc2.terminate()
+                try: proc2.wait(timeout=10)
+                except subprocess.TimeoutExpired: proc2.kill(); proc2.wait()
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try: proc.wait(timeout=10)
+                except subprocess.TimeoutExpired: proc.kill(); proc.wait()
+            if os.path.exists(db):
+                import shutil; shutil.copy2(db, "evidence/live.sqlite3")
+    summary = {"generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+               "ok": all(r["ok"] for r in results), "total": len(results),
+               "passed": sum(1 for r in results if r["ok"]), "results": results}
+    with open("evidence/live_qualification.json", "w") as f: json.dump(summary, f, indent=2)
+    print(json.dumps(summary, indent=1))
+    return 0 if summary["ok"] else 1
+
+if __name__ == "__main__":
+    sys.exit(main())
