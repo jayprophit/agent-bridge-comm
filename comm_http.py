@@ -19,6 +19,13 @@ from urllib.parse import parse_qs, urlparse
 from comm_service import CommService, ServiceError
 
 MAX_BODY = 1_000_000
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+}
 STATIC_FILES = {"index.html": "text/html; charset=utf-8",
                 "app.js": "application/javascript; charset=utf-8",
                 "styles.css": "text/css; charset=utf-8"}
@@ -26,7 +33,7 @@ STATIC_FILES = {"index.html": "text/html; charset=utf-8",
 
 def _json(status: int, obj) -> tuple[int, dict, bytes]:
     return status, {"Content-Type": "application/json; charset=utf-8",
-                    "Cache-Control": "no-store"}, json.dumps(obj, sort_keys=True).encode("utf-8")
+                    "Cache-Control": "no-store", **SECURITY_HEADERS}, json.dumps(obj, sort_keys=True).encode("utf-8")
 
 
 def _authorised(token: str | None, required: str | None) -> bool:
@@ -37,7 +44,7 @@ def _authorised(token: str | None, required: str | None) -> bool:
 
 def handle_api(service: CommService, method: str, path: str, query: dict,
                raw_body: bytes, bearer: str | None, required_token: str | None,
-               web_dir: str | None = None) -> tuple[int, dict, bytes]:
+               web_dir: str | None = None, rate_limiter=None) -> tuple[int, dict, bytes]:
     path = path or "/"
     method = (method or "GET").upper()
     if path == "/api/health" and method == "GET":
@@ -53,13 +60,36 @@ def handle_api(service: CommService, method: str, path: str, query: dict,
             data = f.read(MAX_BODY + 1)
         if len(data) > MAX_BODY:
             return _json(500, {"ok": False, "error": "STATIC_TOO_LARGE"})
-        return 200, {"Content-Type": STATIC_FILES[name], "Cache-Control": "no-store"}, data
+        return 200, {"Content-Type": STATIC_FILES[name], "Cache-Control": "no-store", **SECURITY_HEADERS}, data
     if not path.startswith("/api/") or path == "/api/health":
         return _json(404, {"ok": False, "error": "NOT_FOUND"})
-    if not required_token:
-        return _json(503, {"ok": False, "error": "API_TOKEN_NOT_CONFIGURED"})
-    if not _authorised(bearer, required_token):
-        return _json(401, {"ok": False, "error": "UNAUTHORISED"})
+    principal = service.authenticate(bearer) if hasattr(service, "authenticate") else None
+    legacy_admin = False
+    if principal is None:
+        if not required_token:
+            # distinguish "no auth configured" from bad credentials when agents exist
+            try:
+                has_agents = service._conn.execute("SELECT 1 FROM agents LIMIT 1").fetchone() is not None
+            except Exception:
+                has_agents = False
+            if not has_agents:
+                return _json(503, {"ok": False, "error": "API_TOKEN_NOT_CONFIGURED"})
+            return _json(401, {"ok": False, "error": "UNAUTHORISED"})
+        if not _authorised(bearer, required_token):
+            return _json(401, {"ok": False, "error": "UNAUTHORISED"})
+        legacy_admin = True
+        principal = {"agent_id": "legacy-shared-token", "scopes": ["read", "read_all", "send", "ack", "deliver", "admin"]}
+    scopes = set(principal.get("scopes") or [])
+    agent_id = principal.get("agent_id")
+    if rate_limiter is not None and not rate_limiter.allow(agent_id or "anonymous"):
+        return _json(429, {"ok": False, "error": "RATE_LIMITED"})
+
+    def need(scope: str, own_id=None):
+        if "admin" in scopes or scope in scopes:
+            if own_id is not None and agent_id != own_id and "admin" not in scopes and "read_all" not in scopes:
+                return False
+            return True
+        return False
 
     body = {}
     if method == "POST":
@@ -75,14 +105,26 @@ def handle_api(service: CommService, method: str, path: str, query: dict,
     try:
         if method == "GET" and path == "/api/inbox":
             recipient = (query.get("recipient") or [""])[0]
+            if not need("read", own_id=None):
+                return _json(403, {"ok": False, "error": "FORBIDDEN"})
+            if "read_all" not in scopes and agent_id != recipient:
+                return _json(403, {"ok": False, "error": "FORBIDDEN_RECIPIENT"})
             return _json(200, {"ok": True, "messages": service.inbox(recipient)})
         if method == "GET" and path == "/api/outbox":
             sender = (query.get("sender") or [""])[0]
+            if not need("read"):
+                return _json(403, {"ok": False, "error": "FORBIDDEN"})
+            if "read_all" not in scopes and agent_id != sender:
+                return _json(403, {"ok": False, "error": "FORBIDDEN_SENDER"})
             return _json(200, {"ok": True, "messages": service.outbox(sender)})
         if method == "GET" and path == "/api/dead":
+            if not ({"deliver", "admin", "read_all"} & scopes):
+                return _json(403, {"ok": False, "error": "FORBIDDEN"})
             return _json(200, {"ok": True, "messages": service.dead_letters()})
         if method == "GET" and path == "/api/sync":
             recipient = (query.get("recipient") or [""])[0]
+            if not need("read") or ("read_all" not in scopes and agent_id != recipient):
+                return _json(403, {"ok": False, "error": "FORBIDDEN_RECIPIENT"})
             try:
                 since = int((query.get("since_sequence") or ["0"])[0])
             except ValueError:
@@ -93,8 +135,14 @@ def handle_api(service: CommService, method: str, path: str, query: dict,
             row = service.get(mid)
             if row is None:
                 return _json(404, {"ok": False, "error": "NOT_FOUND"})
+            if "read_all" not in scopes and agent_id not in (row.get("sender"), row.get("recipient")):
+                return _json(403, {"ok": False, "error": "FORBIDDEN"})
             return _json(200, {"ok": True, "message": row, "signature_valid": service.verify(row)})
         if method == "POST" and path == "/api/messages":
+            if "send" not in scopes:
+                return _json(403, {"ok": False, "error": "FORBIDDEN"})
+            if "admin" not in scopes and str(body.get("sender", "")) != agent_id:
+                return _json(403, {"ok": False, "error": "FORBIDDEN_SENDER"})
             res = service.send(str(body.get("sender", "")), str(body.get("recipient", "")),
                                str(body.get("act", "")), body.get("payload"),
                                message_id=body.get("message_id"), correlation_id=body.get("correlation_id"),
@@ -104,6 +152,10 @@ def handle_api(service: CommService, method: str, path: str, query: dict,
             return _json(200 if res.get("duplicate") else 201, res)
         if method == "POST" and path.startswith("/api/message/") and path.endswith("/ack"):
             mid = path[len("/api/message/"):-len("/ack")]
+            if "ack" not in scopes:
+                return _json(403, {"ok": False, "error": "FORBIDDEN"})
+            if "admin" not in scopes and str(body.get("recipient", "")) != agent_id:
+                return _json(403, {"ok": False, "error": "FORBIDDEN_RECIPIENT"})
             res = service.ack(mid, str(body.get("recipient", "")))
             if not res.get("ok"):
                 code = {"NOT_FOUND": 404, "NOT_RECIPIENT": 403, "BAD_STATE": 409}.get(res.get("error"), 400)
@@ -111,9 +163,13 @@ def handle_api(service: CommService, method: str, path: str, query: dict,
             return _json(200, res)
         if method == "POST" and path.startswith("/api/message/") and path.endswith("/retry"):
             mid = path[len("/api/message/"):-len("/retry")]
+            if not ({"deliver", "admin"} & scopes):
+                return _json(403, {"ok": False, "error": "FORBIDDEN"})
             res = service.retry_dead(mid)
             return _json(200 if res.get("ok") else 404, res)
         if method == "POST" and path == "/api/deliver":
+            if not ({"deliver", "admin"} & scopes):
+                return _json(403, {"ok": False, "error": "FORBIDDEN"})
             return _json(200, {"ok": True, **service.deliver_pending()})
         return _json(404, {"ok": False, "error": "NOT_FOUND"})
     except ServiceError as e:
@@ -123,7 +179,7 @@ def handle_api(service: CommService, method: str, path: str, query: dict,
 
 
 def make_server(host: str, port: int, service: CommService, token: str | None,
-                web_dir: str | None) -> ThreadingHTTPServer:
+                web_dir: str | None, rate_limiter=None) -> ThreadingHTTPServer:
     class Handler(BaseHTTPRequestHandler):
         def _serve(self, method: str):
             parsed = urlparse(self.path)
@@ -136,7 +192,7 @@ def make_server(host: str, port: int, service: CommService, token: str | None,
             auth = self.headers.get("Authorization") or ""
             bearer = auth[7:] if auth.startswith("Bearer ") else None
             status, headers, payload = handle_api(
-                service, method, parsed.path, parse_qs(parsed.query), raw, bearer, token, web_dir)
+                service, method, parsed.path, parse_qs(parsed.query), raw, bearer, token, web_dir, rate_limiter)
             self.send_response(status)
             for k, v in headers.items():
                 self.send_header(k, v)
@@ -166,6 +222,9 @@ def main(argv=None) -> int:
     ap.add_argument("--web", default=os.path.join(here, "web"))
     ap.add_argument("--token-env", default="COMM_API_TOKEN")
     ap.add_argument("--secret-env", default="COMM_SIGNING_SECRET")
+    ap.add_argument("--tls-cert", default="")
+    ap.add_argument("--tls-key", default="")
+    ap.add_argument("--rate-limit", type=int, default=120)
     args = ap.parse_args(argv)
     token = os.environ.get(args.token_env, "")
     if not token:
@@ -173,8 +232,21 @@ def main(argv=None) -> int:
         return 2
     secret = os.environ.get(args.secret_env) or None
     service = CommService(args.db, secret=secret)
-    server = make_server(args.host, args.port, service, token, args.web)
-    print(f"Listening on http://{args.host}:{args.port}")
+    from comm_service import RateLimiter
+    server = make_server(args.host, args.port, service, token, args.web, RateLimiter(args.rate_limit))
+    if args.tls_cert or args.tls_key:
+        if not (args.tls_cert and args.tls_key):
+            print("Both --tls-cert and --tls-key are required.", file=sys.stderr)
+            return 2
+        import ssl
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(args.tls_cert, args.tls_key)
+        server.socket = ctx.wrap_socket(server.socket, server_side=True)
+        scheme = "https"
+    else:
+        scheme = "http"
+    print(f"Listening on {scheme}://{args.host}:{args.port}")
     try:
         server.serve_forever()
     finally:

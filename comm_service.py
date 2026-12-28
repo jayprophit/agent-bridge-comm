@@ -1,22 +1,24 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Durable transactional communication service (ABC-04 stdlib backend).
+"""Durable transactional communication service (Agent-Bridge-Comm hardening).
 
-Uses SQLite for transactional outbox/inbox storage, HMAC-SHA256 message
-signing (when a secret is configured), duplicate suppression, replay
-protection, delivery attempts, dead-letter handling, acknowledgements,
-offline sync and health indicators.
+Stdlib only. Implements ABC-S001/S002/S004(partial)/S006/S008/S009/S010/S011/S012
+foundations plus prior durable inbox/outbox/signing/dedupe/dead-letter/sync.
 
-Encryption at rest / private encrypted transport is NOT implemented here:
-Python's standard library has no vetted AEAD. Do not treat HMAC signing as
-confidentiality.
+NOT implemented here (honest):
+- vetted encryption at rest or in transit (ABC-S005; no stdlib AEAD)
+- TLS termination (optional ssl wrapper lives in comm_http CLI and requires certs)
+- full independent qualification / live server tests
 """
 from __future__ import annotations
 
 import hashlib
 import hmac
 import json
+import os
 import sqlite3
+import threading
 import time
+from collections import deque
 from typing import Any, Callable
 
 ACTS = frozenset({
@@ -28,6 +30,7 @@ ACTS = frozenset({
     "ADVERTISE", "SYNCHRONISE", "LEARN", "TEACH", "PREDICT", "OBSERVE", "ACT",
     "CHECKPOINT", "RECOVER", "TERMINATE",
 })
+SCOPES = frozenset({"read", "read_all", "send", "ack", "deliver", "admin"})
 MAX_FIELD = 200
 MAX_PAYLOAD = 400_000
 
@@ -47,44 +50,156 @@ def _digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _check_text(name: str, value: Any) -> str:
-    if not isinstance(value, str) or not value.strip() or len(value) > MAX_FIELD:
+def _check_text(name: str, value: Any, limit: int = MAX_FIELD) -> str:
+    if not isinstance(value, str) or not value.strip() or len(value) > limit:
         raise ServiceError("invalid " + name)
     return value
 
 
+class RateLimiter:
+    """Sliding-window per-key rate limiter (thread-safe, in-process)."""
+    def __init__(self, limit: int = 120, window_s: float = 60.0, clock: Callable[[], float] | None = None):
+        if type(limit) is not int or limit <= 0:
+            raise ServiceError("invalid rate limit")
+        self.limit = limit
+        self.window_s = float(window_s)
+        self.clock = clock or time.monotonic
+        self._events: dict[str, deque] = {}
+        self._lock = threading.Lock()
+
+    def allow(self, key: str) -> bool:
+        now = self.clock()
+        with self._lock:
+            q = self._events.setdefault(key, deque())
+            while q and now - q[0] >= self.window_s:
+                q.popleft()
+            if len(q) >= self.limit:
+                return False
+            q.append(now)
+            return True
+
+
 class CommService:
     def __init__(self, db_path: str = ":memory:", *, secret: str | None = None,
+                 keys: dict[str, str] | None = None, active_key_id: str | None = None,
                  max_attempts: int = 3, clock: Callable[[], float] | None = None):
         if type(max_attempts) is not int or not (1 <= max_attempts <= 100):
             raise ServiceError("invalid max_attempts")
         self.db_path = db_path
-        self.secret = secret
         self.max_attempts = max_attempts
         self.clock = clock or (lambda: time.time())
-        self._conn = sqlite3.connect(db_path, isolation_level=None)
+        self._lock = threading.RLock()
+        self.keys: dict[str, str] = {}
+        if keys:
+            if not all(isinstance(k, str) and k and isinstance(v, str) and v for k, v in keys.items()):
+                raise ServiceError("invalid keys")
+            self.keys = dict(keys)
+            self.active_key_id = active_key_id or next(iter(keys))
+            if self.active_key_id not in self.keys:
+                raise ServiceError("unknown active_key_id")
+        elif secret:
+            self.keys = {"k0": secret}
+            self.active_key_id = "k0"
+        else:
+            self.active_key_id = None
+        self.secret = self.keys.get(self.active_key_id) if self.active_key_id else None
+        self._conn = sqlite3.connect(db_path, isolation_level=None, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA foreign_keys=ON")
+        self._init_schema()
+
+    def _init_schema(self) -> None:
         self._conn.execute("""CREATE TABLE IF NOT EXISTS messages (
             sequence INTEGER PRIMARY KEY AUTOINCREMENT,
             message_id TEXT NOT NULL UNIQUE,
             dedupe_key TEXT UNIQUE,
             sender TEXT NOT NULL, recipient TEXT NOT NULL, act TEXT NOT NULL,
             payload TEXT NOT NULL, payload_digest TEXT NOT NULL,
-            signature TEXT, correlation_id TEXT, reply_to TEXT,
+            signature TEXT, key_id TEXT, correlation_id TEXT, reply_to TEXT,
             status TEXT NOT NULL DEFAULT 'queued',
             attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT,
+            expires_at REAL,
             created_at REAL NOT NULL, updated_at REAL NOT NULL)""")
+        cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(messages)")}
+        for name, decl in (("key_id", "TEXT"), ("expires_at", "REAL")):
+            if name not in cols:
+                self._conn.execute(f"ALTER TABLE messages ADD COLUMN {name} {decl}")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_inbox ON messages(recipient, sequence)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_outbox ON messages(sender, sequence)")
+        self._conn.execute("""CREATE TABLE IF NOT EXISTS schema_version (
+            version INTEGER NOT NULL)""")
+        if self._conn.execute("SELECT COUNT(*) c FROM schema_version").fetchone()["c"] == 0:
+            self._conn.execute("INSERT INTO schema_version(version) VALUES (2)")
+        self._conn.execute("""CREATE TABLE IF NOT EXISTS agents (
+            agent_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE,
+            scopes TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1,
+            created_at REAL NOT NULL)""")
+        self._conn.execute("""CREATE TABLE IF NOT EXISTS audit_log (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT, event_type TEXT NOT NULL,
+            details TEXT NOT NULL, prev_hash TEXT NOT NULL, event_hash TEXT NOT NULL,
+            created_at REAL NOT NULL)""")
+        self._conn.execute("""CREATE TABLE IF NOT EXISTS executions (
+            execution_key TEXT PRIMARY KEY, message_id TEXT NOT NULL,
+            status TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL)""")
 
     def close(self) -> None:
         self._conn.close()
 
-    def _sign(self, body: dict[str, Any]) -> str | None:
-        if not self.secret:
+    # --- identity / scopes (ABC-S001/S002) --------------------------------
+    def register_agent(self, agent_id: str, token: str, scopes: tuple[str, ...] | list[str]) -> dict[str, Any]:
+        _check_text("agent_id", agent_id)
+        if not isinstance(token, str) or len(token) < 12:
+            raise ServiceError("token must be at least 12 characters")
+        scopes_set = set(scopes or ())
+        if not scopes_set or not scopes_set <= SCOPES:
+            raise ServiceError("invalid scopes")
+        th = _digest(token)
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            if self._conn.execute("SELECT 1 FROM agents WHERE agent_id=?", (agent_id,)).fetchone():
+                self._conn.execute("ROLLBACK")
+                return {"ok": False, "error": "AGENT_EXISTS"}
+            self._conn.execute(
+                "INSERT INTO agents(agent_id, token_hash, scopes, active, created_at) VALUES(?,?,?,1,?)",
+                (agent_id, th, json.dumps(sorted(scopes_set)), self.clock()))
+            self._audit_tx("agent_registered", {"agent_id": agent_id, "scopes": sorted(scopes_set)})
+            self._conn.execute("COMMIT")
+            return {"ok": True, "agent_id": agent_id, "scopes": sorted(scopes_set)}
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    def revoke_agent(self, agent_id: str) -> bool:
+        self._conn.execute("BEGIN IMMEDIATE")
+        cur = self._conn.execute("UPDATE agents SET active=0 WHERE agent_id=?", (agent_id,))
+        if cur.rowcount:
+            self._audit_tx("agent_revoked", {"agent_id": agent_id})
+        self._conn.execute("COMMIT")
+        return cur.rowcount == 1
+
+    def authenticate(self, token: str | None) -> dict[str, Any] | None:
+        if not isinstance(token, str) or not token:
             return None
-        return hmac.new(self.secret.encode("utf-8"), canonical(body).encode("utf-8"),
+        row = self._conn.execute("SELECT * FROM agents WHERE token_hash=? AND active=1",
+                                 (_digest(token),)).fetchone()
+        if not row:
+            return None
+        return {"agent_id": row["agent_id"], "scopes": json.loads(row["scopes"])}
+
+    # --- signing with key rotation (ABC-S004 partial) ---------------------
+    def rotate_key(self, key_id: str, new_secret: str) -> None:
+        _check_text("key_id", key_id)
+        if not isinstance(new_secret, str) or not new_secret:
+            raise ServiceError("invalid secret")
+        self.keys[key_id] = new_secret
+        self.active_key_id = key_id
+
+    def _sign(self, body: dict[str, Any], key_id: str | None = None) -> str | None:
+        kid = key_id or self.active_key_id
+        if not kid or kid not in self.keys:
+            return None
+        return hmac.new(self.keys[kid].encode("utf-8"), canonical(body).encode("utf-8"),
                         hashlib.sha256).hexdigest()
 
     def _row(self, r: sqlite3.Row) -> dict[str, Any]:
@@ -93,25 +208,66 @@ class CommService:
         return out
 
     def verify(self, row: dict[str, Any]) -> bool:
-        if not self.secret:
-            return row.get("signature") is None
         body = {"sender": row["sender"], "recipient": row["recipient"], "act": row["act"],
                 "payload_digest": row["payload_digest"], "correlation_id": row.get("correlation_id"),
                 "reply_to": row.get("reply_to"), "dedupe_key": row.get("dedupe_key")}
-        expected = self._sign(body)
-        return isinstance(row.get("signature"), str) and hmac.compare_digest(expected or "", row["signature"])
+        sig = row.get("signature")
+        if sig is None:
+            return not self.keys
+        if not isinstance(sig, str):
+            return False
+        candidates = [row.get("key_id")] if row.get("key_id") in self.keys else list(self.keys)
+        for kid in candidates:
+            expected = self._sign(body, kid)
+            if expected and hmac.compare_digest(expected, sig):
+                return True
+        return False
 
+    # --- audit chain (ABC-S012) -------------------------------------------
+    def _audit_tx(self, event_type: str, details: dict[str, Any]) -> None:
+        last = self._conn.execute("SELECT event_hash FROM audit_log ORDER BY seq DESC LIMIT 1").fetchone()
+        prev = last["event_hash"] if last else "GENESIS"
+        det = canonical(details)
+        ev_hash = _digest(prev + "|" + event_type + "|" + det)
+        self._conn.execute(
+            "INSERT INTO audit_log(event_type,details,prev_hash,event_hash,created_at) VALUES(?,?,?,?,?)",
+            (event_type, det, prev, ev_hash, self.clock()))
+
+    def audit(self, event_type: str, details: dict[str, Any]) -> None:
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._audit_tx(event_type, details)
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    def verify_audit(self) -> dict[str, Any]:
+        prev = "GENESIS"
+        count = 0
+        for r in self._conn.execute("SELECT * FROM audit_log ORDER BY seq"):
+            count += 1
+            expected = _digest(prev + "|" + r["event_type"] + "|" + r["details"])
+            if r["prev_hash"] != prev or r["event_hash"] != expected:
+                return {"ok": False, "events": count, "first_bad_seq": r["seq"]}
+            prev = r["event_hash"]
+        return {"ok": True, "events": count}
+
+    # --- send / inbox / delivery / ack ------------------------------------
     def send(self, sender: str, recipient: str, act: str, payload: Any, *,
              message_id: str | None = None, correlation_id: str | None = None,
-             reply_to: str | None = None, dedupe_key: str | None = None) -> dict[str, Any]:
-        _check_text("sender", sender)
-        _check_text("recipient", recipient)
+             reply_to: str | None = None, dedupe_key: str | None = None,
+             expires_at: float | None = None) -> dict[str, Any]:
+        _check_text("sender", sender); _check_text("recipient", recipient)
         if act not in ACTS:
             raise ServiceError("unknown act")
         for name, v in (("correlation_id", correlation_id), ("reply_to", reply_to),
                         ("dedupe_key", dedupe_key)):
-            if v is not None:
-                _check_text(name, v)
+            if v is not None: _check_text(name, v)
+        now = self.clock()
+        if expires_at is not None:
+            if not isinstance(expires_at, (int, float)) or isinstance(expires_at, bool) or expires_at <= now:
+                raise ServiceError("invalid or past expires_at")
         ptext = canonical(payload)
         if len(ptext) > MAX_PAYLOAD:
             raise ServiceError("payload too large")
@@ -124,76 +280,105 @@ class CommService:
         body = {"sender": sender, "recipient": recipient, "act": act,
                 "payload_digest": pdigest, "correlation_id": correlation_id,
                 "reply_to": reply_to, "dedupe_key": dedupe_key}
-        sig = self._sign(body)
-        now = self.clock()
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
-            existing = self._conn.execute(
-                "SELECT * FROM messages WHERE message_id=? OR (dedupe_key IS NOT NULL AND dedupe_key=?)",
-                (message_id, dedupe_key)).fetchone()
-            if existing is not None:
-                same = (existing["message_id"] == message_id and existing["sender"] == sender
-                        and existing["recipient"] == recipient and existing["act"] == act
-                        and existing["payload_digest"] == pdigest)
-                if dedupe_key is not None and existing["dedupe_key"] == dedupe_key:
-                    same = same or (existing["sender"] == sender and existing["recipient"] == recipient
-                                    and existing["act"] == act and existing["payload_digest"] == pdigest)
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self._conn.execute(
+                    "SELECT * FROM messages WHERE message_id=? OR (dedupe_key IS NOT NULL AND dedupe_key=?)",
+                    (message_id, dedupe_key)).fetchone()
+                if existing is not None:
+                    same = ((existing["message_id"] == message_id or
+                             (dedupe_key is not None and existing["dedupe_key"] == dedupe_key))
+                            and existing["sender"] == sender and existing["recipient"] == recipient
+                            and existing["act"] == act and existing["payload_digest"] == pdigest)
+                    self._conn.execute("COMMIT")
+                    if same:
+                        return {"ok": True, "duplicate": True, "message_id": existing["message_id"],
+                                "status": existing["status"]}
+                    return {"ok": False, "duplicate": False, "error": "CONFLICT_REPLAY",
+                            "message_id": existing["message_id"]}
+                sig = self._sign(body)
+                self._conn.execute(
+                    """INSERT INTO messages(message_id,dedupe_key,sender,recipient,act,payload,
+                       payload_digest,signature,key_id,correlation_id,reply_to,status,expires_at,created_at,updated_at)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?)""",
+                    (message_id, dedupe_key, sender, recipient, act, ptext, pdigest, sig,
+                     self.active_key_id, correlation_id, reply_to, expires_at, now, now))
+                self._audit_tx("message_queued", {"message_id": message_id, "sender": sender,
+                                                  "recipient": recipient, "act": act})
                 self._conn.execute("COMMIT")
-                if same:
-                    return {"ok": True, "duplicate": True, "message_id": existing["message_id"],
-                            "status": existing["status"]}
-                return {"ok": False, "duplicate": False, "error": "CONFLICT_REPLAY",
-                        "message_id": existing["message_id"]}
-            self._conn.execute(
-                """INSERT INTO messages(message_id,dedupe_key,sender,recipient,act,payload,
-                   payload_digest,signature,correlation_id,reply_to,status,created_at,updated_at)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,'queued',?,?)""",
-                (message_id, dedupe_key, sender, recipient, act, ptext, pdigest, sig,
-                 correlation_id, reply_to, now, now))
-            self._conn.execute("COMMIT")
-        except Exception:
-            self._conn.execute("ROLLBACK")
-            raise
-        row = self._conn.execute("SELECT * FROM messages WHERE message_id=?", (message_id,)).fetchone()
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+        row = self._conn.execute("SELECT sequence FROM messages WHERE message_id=?", (message_id,)).fetchone()
         return {"ok": True, "duplicate": False, "message_id": message_id,
                 "sequence": row["sequence"], "status": "queued"}
 
-    def deliver_pending(self, adapter: Callable[[dict[str, Any]], Any] | None = None) -> dict[str, int]:
-        rows = self._conn.execute(
-            "SELECT * FROM messages WHERE status='queued' ORDER BY sequence").fetchall()
+    def deliver_pending(self, adapter: Callable[[dict[str, Any]], Any] | None = None,
+                        worker_id: str | None = None) -> dict[str, int]:
+        """Atomic claim-per-message delivery safe across concurrent workers/connections."""
+        worker = worker_id or f"w-{os.getpid()}"
         delivered = failed = 0
-        for r in rows:
-            msg = self._row(r)
+        now = self.clock()
+        candidates = [r["message_id"] for r in self._conn.execute(
+            "SELECT message_id FROM messages WHERE status='queued' AND (expires_at IS NULL OR expires_at>?) ORDER BY sequence",
+            (now,))]
+        for mid in candidates:
+            with self._lock:
+                self._conn.execute("BEGIN IMMEDIATE")
+                try:
+                    r = self._conn.execute("SELECT * FROM messages WHERE message_id=? AND status='queued'",
+                                           (mid,)).fetchone()
+                    if r is None:
+                        self._conn.execute("COMMIT")
+                        continue
+                    msg = self._row(r)
+                    cur = self._conn.execute(
+                        "UPDATE messages SET status='delivering', updated_at=? WHERE message_id=? AND status='queued'",
+                        (self.clock(), mid))
+                    self._conn.execute("COMMIT")
+                    if cur.rowcount != 1:
+                        continue
+                except Exception:
+                    self._conn.execute("ROLLBACK")
+                    raise
             err = None
             try:
                 if adapter is not None:
                     res = adapter(msg)
                     if res is False:
                         raise RuntimeError("adapter rejected message")
-            except Exception as e:  # transport failure -> retry or dead-letter
+            except Exception as e:
                 err = str(e)[:200]
-            now = self.clock()
-            self._conn.execute("BEGIN IMMEDIATE")
-            if err is None:
-                self._conn.execute(
-                    "UPDATE messages SET status='delivered', attempts=attempts+1, last_error=NULL, updated_at=? WHERE message_id=?",
-                    (now, msg["message_id"]))
-                delivered += 1
-            else:
-                attempts = msg["attempts"] + 1
-                status = "dead" if attempts >= self.max_attempts else "queued"
-                self._conn.execute(
-                    "UPDATE messages SET status=?, attempts=?, last_error=?, updated_at=? WHERE message_id=?",
-                    (status, attempts, err, now, msg["message_id"]))
-                failed += 1
-            self._conn.execute("COMMIT")
+            with self._lock:
+                self._conn.execute("BEGIN IMMEDIATE")
+                try:
+                    if err is None:
+                        attempts = msg["attempts"] + 1
+                        self._conn.execute(
+                            "UPDATE messages SET status='delivered', attempts=?, last_error=NULL, updated_at=? WHERE message_id=?",
+                            (attempts, self.clock(), mid))
+                        self._audit_tx("message_delivered", {"message_id": mid, "worker": worker})
+                        delivered += 1
+                    else:
+                        attempts = msg["attempts"] + 1
+                        status = "dead" if attempts >= self.max_attempts else "queued"
+                        self._conn.execute(
+                            "UPDATE messages SET status=?, attempts=?, last_error=?, updated_at=? WHERE message_id=?",
+                            (status, attempts, err, self.clock(), mid))
+                        self._audit_tx("delivery_failed", {"message_id": mid, "status": status})
+                        failed += 1
+                    self._conn.execute("COMMIT")
+                except Exception:
+                    self._conn.execute("ROLLBACK")
+                    raise
         return {"delivered": delivered, "failed": failed}
 
     def inbox(self, recipient: str, include_acked: bool = False) -> list[dict[str, Any]]:
         _check_text("recipient", recipient)
-        statuses = ("queued", "delivered", "acked") if include_acked else ("queued", "delivered")
-        q = "SELECT * FROM messages WHERE recipient=? AND status IN (%s) ORDER BY sequence" % ",".join("?" * len(statuses))
-        return [self._row(r) for r in self._conn.execute(q, (recipient, *statuses))]
+        statuses = ("queued", "delivering", "delivered") + (("acked",) if include_acked else ())
+        q = "SELECT * FROM messages WHERE recipient=? AND status IN (%s) AND (expires_at IS NULL OR expires_at>?) ORDER BY sequence" % ",".join("?" * len(statuses))
+        return [self._row(r) for r in self._conn.execute(q, (recipient, *statuses, self.clock()))]
 
     def outbox(self, sender: str) -> list[dict[str, Any]]:
         _check_text("sender", sender)
@@ -206,33 +391,28 @@ class CommService:
 
     def ack(self, message_id: str, recipient: str) -> dict[str, Any]:
         _check_text("recipient", recipient)
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
-            r = self._conn.execute("SELECT * FROM messages WHERE message_id=?", (message_id,)).fetchone()
-            if r is None:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                r = self._conn.execute("SELECT * FROM messages WHERE message_id=?", (message_id,)).fetchone()
+                if r is None:
+                    self._conn.execute("COMMIT"); return {"ok": False, "error": "NOT_FOUND"}
+                if r["recipient"] != recipient:
+                    self._conn.execute("COMMIT"); return {"ok": False, "error": "NOT_RECIPIENT"}
+                if r["status"] == "acked":
+                    self._conn.execute("COMMIT"); return {"ok": True, "duplicate": True, "message_id": message_id}
+                if r["status"] not in ("delivered", "queued", "delivering"):
+                    self._conn.execute("COMMIT"); return {"ok": False, "error": "BAD_STATE"}
+                self._conn.execute("UPDATE messages SET status='acked', updated_at=? WHERE message_id=?",
+                                   (self.clock(), message_id))
+                self._audit_tx("message_acked", {"message_id": message_id, "recipient": recipient})
                 self._conn.execute("COMMIT")
-                return {"ok": False, "error": "NOT_FOUND"}
-            if r["recipient"] != recipient:
-                self._conn.execute("COMMIT")
-                return {"ok": False, "error": "NOT_RECIPIENT"}
-            if r["status"] == "acked":
-                self._conn.execute("COMMIT")
-                return {"ok": True, "duplicate": True, "message_id": message_id}
-            if r["status"] not in ("delivered", "queued"):
-                self._conn.execute("COMMIT")
-                return {"ok": False, "error": "BAD_STATE"}
-            self._conn.execute(
-                "UPDATE messages SET status='acked', updated_at=? WHERE message_id=?",
-                (self.clock(), message_id))
-            self._conn.execute("COMMIT")
-            return {"ok": True, "duplicate": False, "message_id": message_id}
-        except Exception:
-            self._conn.execute("ROLLBACK")
-            raise
+                return {"ok": True, "duplicate": False, "message_id": message_id}
+            except Exception:
+                self._conn.execute("ROLLBACK"); raise
 
     def dead_letters(self) -> list[dict[str, Any]]:
-        return [self._row(r) for r in self._conn.execute(
-            "SELECT * FROM messages WHERE status='dead' ORDER BY sequence")]
+        return [self._row(r) for r in self._conn.execute("SELECT * FROM messages WHERE status='dead' ORDER BY sequence")]
 
     def retry_dead(self, message_id: str) -> dict[str, Any]:
         cur = self._conn.execute(
@@ -245,20 +425,70 @@ class CommService:
         if type(since_sequence) is not int or since_sequence < 0:
             raise ServiceError("invalid since_sequence")
         rows = [self._row(r) for r in self._conn.execute(
-            "SELECT * FROM messages WHERE recipient=? AND sequence>? ORDER BY sequence",
-            (recipient, since_sequence))]
+            "SELECT * FROM messages WHERE recipient=? AND sequence>? AND (expires_at IS NULL OR expires_at>?) ORDER BY sequence",
+            (recipient, since_sequence, self.clock()))]
         last = max([r["sequence"] for r in rows], default=since_sequence)
         return {"messages": rows, "next_sequence": last, "count": len(rows)}
+
+    # --- retention / backup / execution idempotency -----------------------
+    def purge_expired(self) -> int:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            cur = self._conn.execute("DELETE FROM messages WHERE expires_at IS NOT NULL AND expires_at<=?", (self.clock(),))
+            if cur.rowcount:
+                self._audit_tx("expired_purged", {"count": cur.rowcount})
+            self._conn.execute("COMMIT")
+            return cur.rowcount
+
+    def backup(self, destination: str) -> dict[str, Any]:
+        if not isinstance(destination, str) or not destination:
+            raise ServiceError("destination required")
+        dst = sqlite3.connect(destination)
+        try:
+            self._conn.backup(dst)
+        finally:
+            dst.close()
+        return {"ok": True, "destination": destination, "bytes": os.path.getsize(destination)}
+
+    def claim_execution(self, execution_key: str, message_id: str) -> dict[str, Any]:
+        """Atomic exactly-once execution claim across retries/duplicate deliveries."""
+        _check_text("execution_key", execution_key); _check_text("message_id", message_id)
+        now = self.clock()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self._conn.execute("SELECT * FROM executions WHERE execution_key=?", (execution_key,)).fetchone()
+                if existing is not None:
+                    self._conn.execute("COMMIT")
+                    return {"claimed": False, "status": existing["status"],
+                            "message_id": existing["message_id"]}
+                self._conn.execute("INSERT INTO executions(execution_key,message_id,status,created_at,updated_at) VALUES(?,?,?,?,?)",
+                                   (execution_key, message_id, "claimed", now, now))
+                self._audit_tx("execution_claimed", {"execution_key": execution_key, "message_id": message_id})
+                self._conn.execute("COMMIT")
+                return {"claimed": True, "status": "claimed", "message_id": message_id}
+            except Exception:
+                self._conn.execute("ROLLBACK"); raise
+
+    def finish_execution(self, execution_key: str, status: str = "completed") -> bool:
+        if status not in ("completed", "failed"):
+            raise ServiceError("invalid execution status")
+        cur = self._conn.execute("UPDATE executions SET status=?, updated_at=? WHERE execution_key=?",
+                                 (status, self.clock(), execution_key))
+        return cur.rowcount == 1
 
     def health(self) -> dict[str, Any]:
         counts = {r["status"]: r["count"] for r in self._conn.execute(
             "SELECT status, COUNT(*) AS count FROM messages GROUP BY status")}
         now = self.clock()
         oldest = self._conn.execute(
-            "SELECT MIN(created_at) AS t FROM messages WHERE status IN ('queued','delivered')").fetchone()["t"]
-        pending = counts.get("queued", 0) + counts.get("delivered", 0)
+            "SELECT MIN(created_at) AS t FROM messages WHERE status IN ('queued','delivering','delivered')").fetchone()["t"]
+        pending = counts.get("queued", 0) + counts.get("delivering", 0) + counts.get("delivered", 0)
         dead = counts.get("dead", 0)
         return {"ok": dead == 0, "counts": counts, "pending": pending, "dead": dead,
                 "oldest_pending_age_s": None if oldest is None else round(max(0.0, now - oldest), 3),
-                "signing": "hmac-sha256" if self.secret else "disabled",
-                "encryption": "not_implemented_stdlib"}
+                "signing": "hmac-sha256" if self.keys else "disabled",
+                "key_id": self.active_key_id,
+                "encryption": "not_implemented_stdlib",
+                "schema_version": self._conn.execute("SELECT version FROM schema_version LIMIT 1").fetchone()["version"],
+                "audit": self.verify_audit()}

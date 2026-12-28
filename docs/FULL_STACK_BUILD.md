@@ -46,3 +46,28 @@ Run server (operator action, not auto-started): `COMM_API_TOKEN=... COMM_SIGNING
 ## Tests evidence (local, this session)
 - `cd <dir> && python3 -m unittest test_queue_audit test_queue_audit_v2 test_comm_service test_comm_http` → 40 tests OK (23 auditor + 17 service/API/front-end).
 - No network, no paid services, £0 spend.
+
+## Production hardening tranche (after review)
+
+| ID | Status | Evidence |
+|---|---|---|
+| ABC-S001 | Partial implemented | Per-agent credentials (`register_agent`, revoke), hashed tokens, scopes (read/read_all/send/ack/deliver/admin); integrity signed with rotated key ids. Not full PKI; legacy shared token remains only when explicitly configured. |
+| ABC-S002 | Implemented (API layer) | Recipient isolation: agents can read/ack only own inbox/outbox/messages unless `read_all`/admin; sender spoofing rejected. |
+| ABC-S003 | Code path only, not qualified | Optional `--tls-cert --tls-key` wraps stdlib server socket with TLS>=1.2; no certificate provisioned, no live server run on device. |
+| ABC-S004 | Partial | `rotate_key(key_id, secret)` with stored key_id per message; verification accepts old keys; full revocation/expiry of old keys not implemented. |
+| ABC-S005 | Not implemented | Stdlib has no AEAD; no homemade crypto. Requires vetted library/deployment KMS. |
+| ABC-S006 | Implemented (in-process) | Body size limit, payload limit, per-agent sliding-window RateLimiter (429), threaded server; distributed limits not covered. |
+| ABC-S007 | Implemented | CSP/script-src 'self', nosniff, X-Frame-Options DENY, Referrer-Policy, Permissions-Policy; front end uses textContent, no inline handlers. |
+| ABC-S008 | Partial implemented | `backup()` via SQLite backup API; schema_version + additive column migration; restore tested by reopening backup. Off-site retention not implemented. |
+| ABC-S009 | Implemented + concurrency test | Atomic claim (`status='delivering'`) per worker; 3 concurrent workers x 6 messages delivered each exactly once in test. |
+| ABC-S010 | Implemented | `expires_at` validation, inbox/sync filtering, `purge_expired()`; retention automation scheduling not implemented. |
+| ABC-S011 | Foundation implemented | Atomic `claim_execution(execution_key, message_id)` + `finish_execution` across two DB connections prevents duplicate execution; runtime wiring pending. |
+| ABC-S012 | Implemented | Hash-chained append-only audit_log with `verify_audit()`; tamper test detects altered event. |
+| ABC-S013 | Partial | Per-agent bearer auth + scope checks inside API; transport-level auth/mTLS and idempotent receipt verification not qualified. |
+| ABC-S014 | Not implemented | No service supervision/auto-restart in this app environment (no daemons/servers started). Deployment unit files pending authorised host. |
+| ABC-S015 | Not started | No independent clean-runner/browser qualification; local tests only (50 total across auditor + service). |
+
+### Honest limits after hardening
+- Still a functional local prototype, not production-qualified.
+- No vetted encryption at rest/in transit; no live server started; no external transport adapters; no Agent-Bridge runtime wiring; no autonomous Kai↔Pi demonstration.
+- Vetted cryptography dependency (e.g., `cryptography`/AEAD) is unavailable in this environment; do not substitute homemade crypto.
