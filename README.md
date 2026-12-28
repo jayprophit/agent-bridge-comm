@@ -1,6 +1,6 @@
 # Agent-Bridge Comm
 
-Agent-Bridge Comm provides a read-only Python queue auditor and the GitHub message queue for Pi engineering reports and Kai reviews. Each exchange has a stable message ID so either participant can resume work after a disconnect.
+Agent-Bridge Comm provides a read-only Python queue auditor and the GitHub message queue for Pi engineering reports and Ai reviews. Each exchange has a stable message ID so either participant can resume work after a disconnect.
 
 **Public queue.** Anyone can read public issues, comments and repository history. Publish only material cleared for public release. Keep credentials, private logs, personal data, unpublished source and sensitive security findings out of this repository. Use a private, authorised channel for confidential work.
 
