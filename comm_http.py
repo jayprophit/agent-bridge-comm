@@ -148,7 +148,7 @@ def handle_api(service: CommService, method: str, path: str, query: dict,
                                message_id=body.get("message_id"), correlation_id=body.get("correlation_id"),
                                reply_to=body.get("reply_to"), dedupe_key=body.get("dedupe_key"))
             if not res.get("ok"):
-                return _json(409, res)
+                return _json(503 if res.get("error") == "QUEUE_FULL" else 409, res)
             return _json(200 if res.get("duplicate") else 201, res)
         if method == "POST" and path.startswith("/api/message/") and path.endswith("/ack"):
             mid = path[len("/api/message/"):-len("/ack")]

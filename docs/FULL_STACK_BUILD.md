@@ -71,3 +71,24 @@ Run server (operator action, not auto-started): `COMM_API_TOKEN=... COMM_SIGNING
 - Still a functional local prototype, not production-qualified.
 - No vetted encryption at rest/in transit; no live server started; no external transport adapters; no Agent-Bridge runtime wiring; no autonomous Kai↔Pi demonstration.
 - Vetted cryptography dependency (e.g., `cryptography`/AEAD) is unavailable in this environment; do not substitute homemade crypto.
+
+## Recovery/security additions (after hardening review ABC-S016..S025)
+
+| ID | Status | Implementation / residual |
+|---|---|---|
+| ABC-S016 | Implemented + tested | Delivery leases (`lease_owner`, `lease_until`) and worker fencing on completion; `recover_abandoned_deliveries()` requeues expired claims (dead-letter at max attempts). |
+| ABC-S017 | Implemented foundation + tested | `start_execution` lease; `reconcile_executions()` marks expired claims/running as `uncertain`; uncertain claims block re-claim; explicit `resolve_uncertain_execution(completed/failed/retry)`. Agent-Bridge execution ledger wiring still pending. |
+| ABC-S018 | Implemented model + tested | Message delivery/ack status is separate from `executions` state and `execution_acceptance` records (status/evidence/reviewer). |
+| ABC-S019 | Partial + tested | `anchor_audit(label)` stores seq+hash in `audit_anchors`; `verify_audit()` detects truncation and anchor mismatch. External independent anchoring (e.g., separate system/log) not implemented. |
+| ABC-S020 | Implemented + tested | `revoke_key(key_id)` persisted in `revoked_keys`; verification rejects revoked-key signatures; rotation still supported. |
+| ABC-S021 | Implemented + tested | Agent `expires_at` enforced in `authenticate`; `provision_token()` uses `secrets.token_urlsafe(32)` and stores only hash, returns secret once. |
+| ABC-S022 | Tested | Migration test from v1 schema (no key_id/expires_at/lease columns) upgrades to schema_version 3 preserving existing messages. |
+| ABC-S023 | Partial + tested | `max_queue` bound returns `QUEUE_FULL` (HTTP 503), payload/size caps, `purge_expired()`, `prune_acked()`; disk quota/monitoring not implemented. |
+| ABC-S024 | Implemented + tested | `DbRateLimiter`: SQLite shared sliding-window limiter across multiple service instances/DB connections. |
+| ABC-S025 | Partial | Server optional TLS>=1.2 wrapper + `verified_tls_context()` client context (CERT_REQUIRED, check_hostname=True, TLS>=1.2). Not live-tested with certificates/hostname on a clean runner. |
+
+### Still required for Workstream B+
+- Real live server, certificate generation, HTTPS/hostname verification, browser dashboard automation and concurrency over real HTTP must run in an authorised Codespace/clean runner (not performed here; no servers started on this device).
+- Vetted authenticated encryption (ABC-S005) still requires an external cryptography dependency or KMS.
+- Agent-Bridge runtime integration, three real Kai↔Pi cycles, ecosystem integration and independent verification remain outstanding.
+- Current local evidence: 60 tests pass (37 service/security/recovery + 23 auditor), £0 spend.

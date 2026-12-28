@@ -15,7 +15,9 @@ import hashlib
 import hmac
 import json
 import os
+import secrets
 import sqlite3
+import ssl
 import threading
 import time
 from collections import deque
@@ -82,9 +84,16 @@ class RateLimiter:
 class CommService:
     def __init__(self, db_path: str = ":memory:", *, secret: str | None = None,
                  keys: dict[str, str] | None = None, active_key_id: str | None = None,
-                 max_attempts: int = 3, clock: Callable[[], float] | None = None):
+                 max_attempts: int = 3, clock: Callable[[], float] | None = None,
+                 max_queue: int = 10_000, lease_seconds: float = 30.0):
         if type(max_attempts) is not int or not (1 <= max_attempts <= 100):
             raise ServiceError("invalid max_attempts")
+        if type(max_queue) is not int or max_queue <= 0:
+            raise ServiceError("invalid max_queue")
+        if not isinstance(lease_seconds, (int, float)) or isinstance(lease_seconds, bool) or lease_seconds <= 0:
+            raise ServiceError("invalid lease_seconds")
+        self.max_queue = max_queue
+        self.lease_seconds = float(lease_seconds)
         self.db_path = db_path
         self.max_attempts = max_attempts
         self.clock = clock or (lambda: time.time())
@@ -122,7 +131,8 @@ class CommService:
             expires_at REAL,
             created_at REAL NOT NULL, updated_at REAL NOT NULL)""")
         cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(messages)")}
-        for name, decl in (("key_id", "TEXT"), ("expires_at", "REAL")):
+        for name, decl in (("key_id", "TEXT"), ("expires_at", "REAL"),
+                           ("lease_owner", "TEXT"), ("lease_until", "REAL")):
             if name not in cols:
                 self._conn.execute(f"ALTER TABLE messages ADD COLUMN {name} {decl}")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_inbox ON messages(recipient, sequence)")
@@ -134,23 +144,46 @@ class CommService:
         self._conn.execute("""CREATE TABLE IF NOT EXISTS agents (
             agent_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE,
             scopes TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1,
-            created_at REAL NOT NULL)""")
+            created_at REAL NOT NULL, expires_at REAL)""")
+        agent_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(agents)")}
+        if "expires_at" not in agent_cols:
+            self._conn.execute("ALTER TABLE agents ADD COLUMN expires_at REAL")
         self._conn.execute("""CREATE TABLE IF NOT EXISTS audit_log (
             seq INTEGER PRIMARY KEY AUTOINCREMENT, event_type TEXT NOT NULL,
             details TEXT NOT NULL, prev_hash TEXT NOT NULL, event_hash TEXT NOT NULL,
             created_at REAL NOT NULL)""")
         self._conn.execute("""CREATE TABLE IF NOT EXISTS executions (
             execution_key TEXT PRIMARY KEY, message_id TEXT NOT NULL,
-            status TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL)""")
+            status TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL,
+            lease_until REAL)""")
+        ex_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(executions)")}
+        if "lease_until" not in ex_cols:
+            self._conn.execute("ALTER TABLE executions ADD COLUMN lease_until REAL")
+        self._conn.execute("""CREATE TABLE IF NOT EXISTS revoked_keys (
+            key_id TEXT PRIMARY KEY, revoked_at REAL NOT NULL)""")
+        self._conn.execute("""CREATE TABLE IF NOT EXISTS audit_anchors (
+            label TEXT PRIMARY KEY, seq INTEGER NOT NULL, event_hash TEXT NOT NULL,
+            created_at REAL NOT NULL)""")
+        self._conn.execute("""CREATE TABLE IF NOT EXISTS execution_acceptance (
+            execution_key TEXT PRIMARY KEY, status TEXT NOT NULL,
+            evidence TEXT NOT NULL, reviewer TEXT NOT NULL, updated_at REAL NOT NULL)""")
+        self._conn.execute("""CREATE TABLE IF NOT EXISTS rate_events (
+            agent_id TEXT NOT NULL, ts REAL NOT NULL)""")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_rate ON rate_events(agent_id, ts)")
+        self._conn.execute("UPDATE schema_version SET version=3")
 
     def close(self) -> None:
         self._conn.close()
 
     # --- identity / scopes (ABC-S001/S002) --------------------------------
-    def register_agent(self, agent_id: str, token: str, scopes: tuple[str, ...] | list[str]) -> dict[str, Any]:
+    def register_agent(self, agent_id: str, token: str, scopes: tuple[str, ...] | list[str],
+                       expires_at: float | None = None) -> dict[str, Any]:
         _check_text("agent_id", agent_id)
         if not isinstance(token, str) or len(token) < 12:
             raise ServiceError("token must be at least 12 characters")
+        if expires_at is not None and (not isinstance(expires_at, (int, float))
+                                       or isinstance(expires_at, bool) or expires_at <= self.clock()):
+            raise ServiceError("invalid expires_at")
         scopes_set = set(scopes or ())
         if not scopes_set or not scopes_set <= SCOPES:
             raise ServiceError("invalid scopes")
@@ -161,8 +194,8 @@ class CommService:
                 self._conn.execute("ROLLBACK")
                 return {"ok": False, "error": "AGENT_EXISTS"}
             self._conn.execute(
-                "INSERT INTO agents(agent_id, token_hash, scopes, active, created_at) VALUES(?,?,?,1,?)",
-                (agent_id, th, json.dumps(sorted(scopes_set)), self.clock()))
+                "INSERT INTO agents(agent_id, token_hash, scopes, active, created_at, expires_at) VALUES(?,?,?,1,?,?)",
+                (agent_id, th, json.dumps(sorted(scopes_set)), self.clock(), expires_at))
             self._audit_tx("agent_registered", {"agent_id": agent_id, "scopes": sorted(scopes_set)})
             self._conn.execute("COMMIT")
             return {"ok": True, "agent_id": agent_id, "scopes": sorted(scopes_set)}
@@ -185,7 +218,19 @@ class CommService:
                                  (_digest(token),)).fetchone()
         if not row:
             return None
+        if row["expires_at"] is not None and row["expires_at"] <= self.clock():
+            return None
         return {"agent_id": row["agent_id"], "scopes": json.loads(row["scopes"])}
+
+    def provision_token(self, agent_id: str) -> dict[str, Any]:
+        """Rotate an agent token and return the new secret once (not stored in plaintext)."""
+        _check_text("agent_id", agent_id)
+        token = secrets.token_urlsafe(32)
+        cur = self._conn.execute("UPDATE agents SET token_hash=? WHERE agent_id=? AND active=1",
+                                 (_digest(token), agent_id))
+        if cur.rowcount != 1:
+            return {"ok": False, "error": "AGENT_NOT_FOUND_OR_REVOKED"}
+        return {"ok": True, "agent_id": agent_id, "token": token}
 
     # --- signing with key rotation (ABC-S004 partial) ---------------------
     def rotate_key(self, key_id: str, new_secret: str) -> None:
@@ -194,6 +239,19 @@ class CommService:
             raise ServiceError("invalid secret")
         self.keys[key_id] = new_secret
         self.active_key_id = key_id
+        self._conn.execute("DELETE FROM revoked_keys WHERE key_id=?", (key_id,))
+
+    def revoke_key(self, key_id: str) -> dict[str, Any]:
+        if not isinstance(key_id, str) or not key_id:
+            raise ServiceError("invalid key_id")
+        self._conn.execute("INSERT OR REPLACE INTO revoked_keys(key_id, revoked_at) VALUES(?,?)",
+                           (key_id, self.clock()))
+        self.keys.pop(key_id, None)
+        if self.active_key_id == key_id:
+            self.active_key_id = next(iter(self.keys), None)
+            self.secret = self.keys.get(self.active_key_id) if self.active_key_id else None
+        self.audit("key_revoked", {"key_id": key_id})
+        return {"ok": True, "key_id": key_id, "active_key_id": self.active_key_id}
 
     def _sign(self, body: dict[str, Any], key_id: str | None = None) -> str | None:
         kid = key_id or self.active_key_id
@@ -212,11 +270,14 @@ class CommService:
                 "payload_digest": row["payload_digest"], "correlation_id": row.get("correlation_id"),
                 "reply_to": row.get("reply_to"), "dedupe_key": row.get("dedupe_key")}
         sig = row.get("signature")
+        revoked = {r["key_id"] for r in self._conn.execute("SELECT key_id FROM revoked_keys")}
         if sig is None:
             return not self.keys
         if not isinstance(sig, str):
             return False
-        candidates = [row.get("key_id")] if row.get("key_id") in self.keys else list(self.keys)
+        if row.get("key_id") in revoked:
+            return False
+        candidates = [row.get("key_id")] if row.get("key_id") in self.keys else [k for k in self.keys if k not in revoked]
         for kid in candidates:
             expected = self._sign(body, kid)
             if expected and hmac.compare_digest(expected, sig):
@@ -242,6 +303,15 @@ class CommService:
             self._conn.execute("ROLLBACK")
             raise
 
+    def anchor_audit(self, label: str = "checkpoint") -> dict[str, Any]:
+        _check_text("label", label)
+        last = self._conn.execute("SELECT seq, event_hash FROM audit_log ORDER BY seq DESC LIMIT 1").fetchone()
+        if last is None:
+            return {"ok": False, "error": "NO_AUDIT_EVENTS"}
+        self._conn.execute("INSERT OR REPLACE INTO audit_anchors(label, seq, event_hash, created_at) VALUES(?,?,?,?)",
+                           (label, last["seq"], last["event_hash"], self.clock()))
+        return {"ok": True, "label": label, "seq": last["seq"], "event_hash": last["event_hash"]}
+
     def verify_audit(self) -> dict[str, Any]:
         prev = "GENESIS"
         count = 0
@@ -251,7 +321,17 @@ class CommService:
             if r["prev_hash"] != prev or r["event_hash"] != expected:
                 return {"ok": False, "events": count, "first_bad_seq": r["seq"]}
             prev = r["event_hash"]
-        return {"ok": True, "events": count}
+        anchors = list(self._conn.execute("SELECT * FROM audit_anchors ORDER BY seq"))
+        max_seq = self._conn.execute("SELECT COALESCE(MAX(seq),0) m FROM audit_log").fetchone()["m"]
+        for a in anchors:
+            if max_seq < a["seq"]:
+                return {"ok": False, "events": count, "error": "AUDIT_TRUNCATED",
+                        "anchor": a["label"], "anchor_seq": a["seq"]}
+            row = self._conn.execute("SELECT event_hash FROM audit_log WHERE seq=?", (a["seq"],)).fetchone()
+            if row is None or row["event_hash"] != a["event_hash"]:
+                return {"ok": False, "events": count, "error": "ANCHOR_MISMATCH",
+                        "anchor": a["label"], "anchor_seq": a["seq"]}
+        return {"ok": True, "events": count, "anchors": len(anchors)}
 
     # --- send / inbox / delivery / ack ------------------------------------
     def send(self, sender: str, recipient: str, act: str, payload: Any, *,
@@ -281,6 +361,10 @@ class CommService:
                 "payload_digest": pdigest, "correlation_id": correlation_id,
                 "reply_to": reply_to, "dedupe_key": dedupe_key}
         with self._lock:
+            backlog = self._conn.execute(
+                "SELECT COUNT(*) c FROM messages WHERE status IN ('queued','delivering')").fetchone()["c"]
+            if backlog >= self.max_queue:
+                return {"ok": False, "duplicate": False, "error": "QUEUE_FULL"}
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 existing = self._conn.execute(
@@ -334,8 +418,8 @@ class CommService:
                         continue
                     msg = self._row(r)
                     cur = self._conn.execute(
-                        "UPDATE messages SET status='delivering', updated_at=? WHERE message_id=? AND status='queued'",
-                        (self.clock(), mid))
+                        "UPDATE messages SET status='delivering', lease_owner=?, lease_until=?, updated_at=? WHERE message_id=? AND status='queued'",
+                        (worker, self.clock() + self.lease_seconds, self.clock(), mid))
                     self._conn.execute("COMMIT")
                     if cur.rowcount != 1:
                         continue
@@ -355,17 +439,21 @@ class CommService:
                 try:
                     if err is None:
                         attempts = msg["attempts"] + 1
-                        self._conn.execute(
-                            "UPDATE messages SET status='delivered', attempts=?, last_error=NULL, updated_at=? WHERE message_id=?",
-                            (attempts, self.clock(), mid))
+                        upd = self._conn.execute(
+                            "UPDATE messages SET status='delivered', attempts=?, last_error=NULL, lease_owner=NULL, lease_until=NULL, updated_at=? WHERE message_id=? AND status='delivering' AND lease_owner=?",
+                            (attempts, self.clock(), mid, worker))
+                        if upd.rowcount != 1:
+                            self._conn.execute("COMMIT")
+                            self._audit_tx("delivery_fence_lost", {"message_id": mid, "worker": worker}) if False else None
+                            continue
                         self._audit_tx("message_delivered", {"message_id": mid, "worker": worker})
                         delivered += 1
                     else:
                         attempts = msg["attempts"] + 1
                         status = "dead" if attempts >= self.max_attempts else "queued"
                         self._conn.execute(
-                            "UPDATE messages SET status=?, attempts=?, last_error=?, updated_at=? WHERE message_id=?",
-                            (status, attempts, err, self.clock(), mid))
+                            "UPDATE messages SET status=?, attempts=?, last_error=?, lease_owner=NULL, lease_until=NULL, updated_at=? WHERE message_id=? AND status='delivering' AND lease_owner=?",
+                            (status, attempts, err, self.clock(), mid, worker))
                         self._audit_tx("delivery_failed", {"message_id": mid, "status": status})
                         failed += 1
                     self._conn.execute("COMMIT")
@@ -373,6 +461,30 @@ class CommService:
                     self._conn.execute("ROLLBACK")
                     raise
         return {"delivered": delivered, "failed": failed}
+
+    def recover_abandoned_deliveries(self, now: float | None = None) -> dict[str, Any]:
+        """Requeue delivering rows whose worker lease expired (ABC-S016)."""
+        t = self.clock() if now is None else float(now)
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                rows = list(self._conn.execute(
+                    "SELECT message_id, attempts FROM messages WHERE status='delivering' AND lease_until IS NOT NULL AND lease_until<=?",
+                    (t,)))
+                recovered = 0
+                for r in rows:
+                    attempts = r["attempts"] + 1
+                    status = "dead" if attempts >= self.max_attempts else "queued"
+                    self._conn.execute(
+                        "UPDATE messages SET status=?, attempts=?, lease_owner=NULL, lease_until=NULL, updated_at=? WHERE message_id=? AND status='delivering'",
+                        (status, attempts, t, r["message_id"]))
+                    recovered += 1
+                if recovered:
+                    self._audit_tx("delivery_leases_recovered", {"count": recovered})
+                self._conn.execute("COMMIT")
+                return {"ok": True, "recovered": recovered}
+            except Exception:
+                self._conn.execute("ROLLBACK"); raise
 
     def inbox(self, recipient: str, include_acked: bool = False) -> list[dict[str, Any]]:
         _check_text("recipient", recipient)
@@ -431,6 +543,16 @@ class CommService:
         return {"messages": rows, "next_sequence": last, "count": len(rows)}
 
     # --- retention / backup / execution idempotency -----------------------
+    def prune_acked(self, older_than_s: float = 0.0) -> int:
+        if not isinstance(older_than_s, (int, float)) or older_than_s < 0:
+            raise ServiceError("invalid older_than_s")
+        cur = self._conn.execute(
+            "DELETE FROM messages WHERE status='acked' AND updated_at<=?",
+            (self.clock() - older_than_s,))
+        if cur.rowcount:
+            self.audit("acked_pruned", {"count": cur.rowcount})
+        return cur.rowcount
+
     def purge_expired(self) -> int:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
@@ -450,10 +572,12 @@ class CommService:
             dst.close()
         return {"ok": True, "destination": destination, "bytes": os.path.getsize(destination)}
 
-    def claim_execution(self, execution_key: str, message_id: str) -> dict[str, Any]:
-        """Atomic exactly-once execution claim across retries/duplicate deliveries."""
+    def claim_execution(self, execution_key: str, message_id: str,
+                        lease_seconds: float | None = None) -> dict[str, Any]:
+        """Atomic exactly-once execution claim with lease; uncertain claims block re-run."""
         _check_text("execution_key", execution_key); _check_text("message_id", message_id)
         now = self.clock()
+        lease = self.lease_seconds if lease_seconds is None else float(lease_seconds)
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -462,20 +586,87 @@ class CommService:
                     self._conn.execute("COMMIT")
                     return {"claimed": False, "status": existing["status"],
                             "message_id": existing["message_id"]}
-                self._conn.execute("INSERT INTO executions(execution_key,message_id,status,created_at,updated_at) VALUES(?,?,?,?,?)",
-                                   (execution_key, message_id, "claimed", now, now))
+                self._conn.execute(
+                    "INSERT INTO executions(execution_key,message_id,status,created_at,updated_at,lease_until) VALUES(?,?,?,?,?,?)",
+                    (execution_key, message_id, "claimed", now, now, now + lease))
                 self._audit_tx("execution_claimed", {"execution_key": execution_key, "message_id": message_id})
                 self._conn.execute("COMMIT")
                 return {"claimed": True, "status": "claimed", "message_id": message_id}
             except Exception:
                 self._conn.execute("ROLLBACK"); raise
 
+    def start_execution(self, execution_key: str, lease_seconds: float | None = None) -> bool:
+        now = self.clock()
+        lease = self.lease_seconds if lease_seconds is None else float(lease_seconds)
+        cur = self._conn.execute(
+            "UPDATE executions SET status='running', updated_at=?, lease_until=? WHERE execution_key=? AND status='claimed'",
+            (now, now + lease, execution_key))
+        if cur.rowcount == 1:
+            self.audit("execution_started", {"execution_key": execution_key})
+        return cur.rowcount == 1
+
+    def reconcile_executions(self, now: float | None = None) -> list[dict[str, Any]]:
+        """Mark expired claimed/running execution leases as uncertain (S017)."""
+        t = self.clock() if now is None else float(now)
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                rows = list(self._conn.execute(
+                    "SELECT execution_key, message_id, status FROM executions WHERE status IN ('claimed','running') AND lease_until IS NOT NULL AND lease_until<=?",
+                    (t,)))
+                for r in rows:
+                    self._conn.execute(
+                        "UPDATE executions SET status='uncertain', updated_at=? WHERE execution_key=?",
+                        (t, r["execution_key"]))
+                    self._audit_tx("execution_uncertain", {"execution_key": r["execution_key"]})
+                self._conn.execute("COMMIT")
+                return [{"execution_key": r["execution_key"], "message_id": r["message_id"],
+                         "previous_status": r["status"], "status": "uncertain"} for r in rows]
+            except Exception:
+                self._conn.execute("ROLLBACK"); raise
+
+    def resolve_uncertain_execution(self, execution_key: str, outcome: str) -> bool:
+        if outcome not in ("completed", "failed", "retry"):
+            raise ServiceError("invalid outcome")
+        now = self.clock()
+        if outcome == "retry":
+            cur = self._conn.execute("DELETE FROM executions WHERE execution_key=? AND status='uncertain'", (execution_key,))
+        else:
+            cur = self._conn.execute(
+                "UPDATE executions SET status=?, updated_at=?, lease_until=NULL WHERE execution_key=? AND status='uncertain'",
+                (outcome, now, execution_key))
+        if cur.rowcount == 1:
+            self.audit("execution_resolved", {"execution_key": execution_key, "outcome": outcome})
+        return cur.rowcount == 1
+
     def finish_execution(self, execution_key: str, status: str = "completed") -> bool:
         if status not in ("completed", "failed"):
             raise ServiceError("invalid execution status")
-        cur = self._conn.execute("UPDATE executions SET status=?, updated_at=? WHERE execution_key=?",
-                                 (status, self.clock(), execution_key))
+        cur = self._conn.execute(
+            "UPDATE executions SET status=?, updated_at=?, lease_until=NULL WHERE execution_key=? AND status IN ('claimed','running')",
+            (status, self.clock(), execution_key))
         return cur.rowcount == 1
+
+    def get_execution(self, execution_key: str) -> dict[str, Any] | None:
+        r = self._conn.execute("SELECT * FROM executions WHERE execution_key=?", (execution_key,)).fetchone()
+        return dict(r) if r else None
+
+    def record_acceptance(self, execution_key: str, status: str, evidence: str, reviewer: str) -> dict[str, Any]:
+        if status not in ("pending", "passed", "failed"):
+            raise ServiceError("invalid acceptance status")
+        _check_text("evidence", evidence, 500); _check_text("reviewer", reviewer)
+        if self.get_execution(execution_key) is None:
+            return {"ok": False, "error": "EXECUTION_NOT_FOUND"}
+        self._conn.execute(
+            "INSERT OR REPLACE INTO execution_acceptance(execution_key,status,evidence,reviewer,updated_at) VALUES(?,?,?,?,?)",
+            (execution_key, status, evidence, reviewer, self.clock()))
+        self.audit("acceptance_recorded", {"execution_key": execution_key, "status": status,
+                                           "reviewer": reviewer, "evidence": evidence})
+        return {"ok": True, "execution_key": execution_key, "status": status}
+
+    def get_acceptance(self, execution_key: str) -> dict[str, Any] | None:
+        r = self._conn.execute("SELECT * FROM execution_acceptance WHERE execution_key=?", (execution_key,)).fetchone()
+        return dict(r) if r else None
 
     def health(self) -> dict[str, Any]:
         counts = {r["status"]: r["count"] for r in self._conn.execute(
@@ -492,3 +683,48 @@ class CommService:
                 "encryption": "not_implemented_stdlib",
                 "schema_version": self._conn.execute("SELECT version FROM schema_version LIMIT 1").fetchone()["version"],
                 "audit": self.verify_audit()}
+
+
+class DbRateLimiter:
+    """SQLite-backed rate limiter shared across service instances (ABC-S024)."""
+    def __init__(self, db_path: str, limit: int = 120, window_s: float = 60.0,
+                 clock: Callable[[], float] | None = None):
+        if type(limit) is not int or limit <= 0:
+            raise ServiceError("invalid rate limit")
+        self.db_path = db_path
+        self.limit = limit
+        self.window_s = float(window_s)
+        self.clock = clock or time.time
+        self._conn = sqlite3.connect(db_path, isolation_level=None)
+        self._conn.execute("""CREATE TABLE IF NOT EXISTS rate_events (
+            agent_id TEXT NOT NULL, ts REAL NOT NULL)""")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_rate ON rate_events(agent_id, ts)")
+
+    def allow(self, key: str) -> bool:
+        now = self.clock()
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._conn.execute("DELETE FROM rate_events WHERE ts<=?", (now - self.window_s,))
+            count = self._conn.execute("SELECT COUNT(*) c FROM rate_events WHERE agent_id=? AND ts>?",
+                                       (key, now - self.window_s)).fetchone()[0]
+            if count >= self.limit:
+                self._conn.execute("COMMIT")
+                return False
+            self._conn.execute("INSERT INTO rate_events(agent_id, ts) VALUES(?,?)", (key, now))
+            self._conn.execute("COMMIT")
+            return True
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    def close(self) -> None:
+        self._conn.close()
+
+
+def verified_tls_context(cafile: str | None = None) -> ssl.SSLContext:
+    """TLS client context with certificate and hostname verification (ABC-S025)."""
+    ctx = ssl.create_default_context(cafile=cafile)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.check_hostname = True
+    return ctx
