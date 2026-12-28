@@ -5,5 +5,7 @@
   "programme_id": "prg-93bbc3a82de3",
   "protocol_version": "1.2.0-owner-context-build-order",
   "publisher": "manual",
-  "status": "reserved"
+  "status": "published",
+  "review_id": "KAI-COMM-REVIEW-024",
+  "review_issue": 42
 }
