@@ -32,3 +32,20 @@ Baseline commit: eb755e68c25fe2fe0f11ede18eb7c9acad5588b5 (agent-bridge-comm mai
 - Agent-Bridge runtime integration (Phase 4), real Kai<->Pi three cycles with operator/receiving environment (Phase 6), external transport adapters (Phase 5) and ecosystem integration not done.
 - PR #11 remains open/preserved; PR #38 remains open/unmerged.
 - Spend £0 (public GitHub runner free).
+
+
+## Artifact inspection addendum (verified by Pi, 2026-12-28)
+
+### Run 52300503000 artifact 18053055391 (643083 bytes, sha256 8349fd43...af36d)
+- Downloaded via app GitHub connection; digest matched Kai's reported SHA.
+- Inspection exposed a **false positive**: workflow piped tests/qualification through `tee` without `pipefail`; job showed success while live_qualification.json had ok=false (15/16, mobile horizontal overflow FAIL) and unittest.log had 3 crypto errors (`CryptoProvider._revoked` init bug) with 1 skip. No secrets found in artifact.
+- Fixes: pipefail with shell bash on steps; CryptoProvider init order; CSS box-sizing/input width fix; pinned versions replaced after failed install attempt.
+
+### Run 52303984774 artifact 18054111067 (639699 bytes, sha256 774d70ab...b92f9), commit 1b89749f
+- Downloaded and inspected: live_qualification.json **ok=true, 22/22 checks pass**:
+  HTTPS verified cert; untrusted cert rejected; hostname mismatch rejected; 401 unauth; send; duplicate; replay conflict; inbox; ack; 16 concurrent clients; browser dashboard ok=true mobile+desktop (message visible, no overflow, no page errors); restart persistence/signature/inbox; encrypted server ready; vetted_crypto_available; encrypted send/roundtrip; plaintext not stored (payload null, ciphertext only); plaintext absent from DB file.
+- browser.json: ok=true, message_visible=true, horizontal_overflow=false, page_errors=[].
+- unittest.log: Ran 65 tests, OK (skipped=1) — expected unavailable-provider test skipped because cryptography present.
+- pip-freeze.txt: cryptography==51.0.1, playwright==1.66.1, cffi==2.1.1, greenlet==3.5.6, pycparser==3.12.
+- Secret-pattern scan of artifact text: 0 hits.
+- Workflow now pins cryptography==51.0.1 and playwright==1.66.1; a fresh run should confirm pinned install.
