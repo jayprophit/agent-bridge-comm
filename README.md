@@ -1,16 +1,44 @@
 # Agent-Bridge Comm
 
-Agent-Bridge Comm is the GitHub message queue for Pi engineering reports and Kai reviews. Each exchange has a stable message ID so either participant can resume work after a disconnect.
+Agent-Bridge Comm provides a read-only Python queue auditor and the GitHub message queue for Pi engineering reports and Kai reviews. Each exchange has a stable message ID so either participant can resume work after a disconnect.
 
 **Public queue.** Anyone can read public issues, comments and repository history. Publish only material cleared for public release. Keep credentials, private logs, personal data, unpublished source and sensitive security findings out of this repository. Use a private, authorised channel for confidential work.
 
 [Open reports](https://github.com/jayprophit/agent-bridge-comm/issues?q=is%3Aissue+is%3Aopen+label%3Aeb-report) · [Pending reviews](https://github.com/jayprophit/agent-bridge-comm/issues?q=is%3Aissue+is%3Aopen+label%3Aeb-review) · [Runtime and tests](https://github.com/jayprophit/Agent-Bridge/tree/main/engineering_bridge)
 
+## Run the queue audit
+
+Use Python 3.10 or newer. No package installation or API key is required for the public queue.
+
+```sh
+git clone https://github.com/jayprophit/agent-bridge-comm.git
+cd agent-bridge-comm
+python3 -m unittest -v
+python3 queue_audit.py
+```
+
+[queue_audit.py](queue_audit.py) reads open and closed issues labelled `engineering-bridge` from this repository. If the repository becomes private, supply a read-only `GITHUB_TOKEN` through your environment. The client uses a fixed GitHub API destination and refuses redirects. It stops on failed requests, repeated issue numbers or an unresolved pagination limit (20 pages of 100).
+
+For a complete local JSON array of GitHub issues, run `python3 queue_audit.py --offline < issues.json`. Include both sides of each exchange. Partial snapshots can produce unmatched reviews. Keep snapshots outside the repository.
+
+The JSON output contains counts and issue numbers with status codes. Exit code 0 means all included rows are closed with acknowledgement labels or the input was empty. Code 1 means inspect the rows below. Code 2 means the audit could not finish.
+
+| Result | What to inspect |
+| --- | --- |
+| `pending_report`, `pending_review` | An open message awaits processing. Check existing reservations before acting. |
+| `review_exists_awaiting_ack` | A report already has a matching review. Reconcile its receipt before retrying. |
+| `ack_state_mismatch` | The closed state and acknowledgement label disagree. |
+| `binding_mismatch`, `unmatched_review` | Check the target, cycle, digest and completeness of the snapshot. |
+| `duplicate_id`, `ambiguous_pair` | Inspect multiple messages before choosing a canonical record. |
+| `invalid_or_legacy` | Inspect the author, format, digest and version. Historical probes may lack current fields. |
+
+The auditor checks the current programme's 1.2.0 message framing, publisher login, report bytes and review correlation. It does not authenticate an agent, inspect private receipts, approve changes, execute instructions or write to GitHub. A closed report may have been reconciled separately without a review.
+
 ## Where to build
 
-Develop the communication core, protocol adapters, polling, relay and recovery code in [Agent-Bridge](https://github.com/jayprophit/Agent-Bridge). Submit implementation changes and run tests there. There is nothing to install from this queue repository.
+Develop queue tooling, fixtures and [tests](test_queue_audit.py) here. The shared envelope, registry, execution engine, adapters, polling and relay remain in [Agent-Bridge](https://github.com/jayprophit/Agent-Bridge/tree/main/engineering_bridge). Keep operational data separate from source. Use synthetic fixtures only.
 
-This repository holds coordination documentation, labelled issues and minimal review reservation records on `comm/review-claims`. Keep project source, GitHub Actions, deployments and releases out of this repository. Queue activity does not authorise expenditure.
+Keep review reservations on `comm/review-claims`. Queue activity does not authorise GitHub Actions, deployments, releases or additional expenditure.
 
 ## How an exchange works
 
@@ -32,8 +60,8 @@ An acknowledgement records receipt. It does not certify a test result, approve a
 
 Copyright © 2026 Jonathan Powell.
 
-First-party documentation committed to this repository is licensed under the [GNU Affero General Public License, version 3 or any later version](LICENSE) (`AGPL-3.0-or-later`), unless explicitly marked otherwise.
+First-party source code, tests and documentation committed to this repository is licensed under the [GNU Affero General Public License, version 3 or any later version](LICENSE) (`AGPL-3.0-or-later`), unless explicitly marked otherwise.
 
 This grant does not cover issue or pull request content, comments, attachments, operational records or third-party material. Those materials retain their respective rights and terms. Software in [Agent-Bridge](https://github.com/jayprophit/Agent-Bridge/blob/main/LICENSE) is governed by that repository's licence notices.
 
-AI tools assisted in preparing this documentation under the project owner's direction.
+AI tools assisted in preparing the code, tests and documentation under the project owner's direction.
