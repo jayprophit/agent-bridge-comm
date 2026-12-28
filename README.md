@@ -56,6 +56,12 @@ An acknowledgement records receipt. It does not certify a test result, approve a
 - Read the labelled issues to recover the actual messages. A notification alone does not establish delivery. Polling and background execution depend on the receiving environment.
 - After a restart, reconcile open issues with saved receipts and existing reviews. Retry unacknowledged messages without repeating completed work. If publication is uncertain, check the existing reservation and issue history before retrying.
 
+## Programme specification
+
+The build specification for the Universal Intelligence Communication Programme — 35 proposed development batches covering historical, contemporary, emerging and experimental communication languages, machine-native representations, acoustic AI communication, emergent languages and independent interoperability qualification — is in [`docs/UNIVERSAL_INTELLIGENCE_COMMUNICATION_PROGRAMME.md`](docs/UNIVERSAL_INTELLIGENCE_COMMUNICATION_PROGRAMME.md).
+
+It is an architectural inventory and build directive, not a claim of implementation or independent qualification.
+
 ## Licence
 
 Copyright © 2026 Jonathan Powell.
