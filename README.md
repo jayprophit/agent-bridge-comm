@@ -1,6 +1,6 @@
 # Agent-Bridge Comm
 
-Agent-Bridge Comm provides a read-only Python queue auditor and the GitHub message queue for Pi engineering reports and Ai reviews. Each exchange has a stable message ID so either participant can resume work after a disconnect.
+Agent-Bridge Comm provides a read-only Python queue auditor and the GitHub message queue for Pi engineering reports and Kai reviews. Each exchange has a stable message ID so either participant can resume work after a disconnect.
 
 **Public queue.** Anyone can read public issues, comments and repository history. Publish only material cleared for public release. Keep credentials, private logs, personal data, unpublished source and sensitive security findings out of this repository. Use a private, authorised channel for confidential work.
 
@@ -63,6 +63,14 @@ The build specification for the Universal Intelligence Communication Programme â
 It is an architectural inventory and build directive, not a claim of implementation or independent qualification.
 
 The dedicated AI-specific extension (AI communication languages, emergent languages, direct AI communication without human language, Batches 28â€“35 and proposed native ecosystem languages) is in [`docs/UNIVERSAL_AI_LANGUAGE_EMERGENT_COMMUNICATION_EXTENSION.md`](docs/UNIVERSAL_AI_LANGUAGE_EMERGENT_COMMUNICATION_EXTENSION.md).
+
+## Full-stack communication service
+
+Python standard-library backend + SQLite durable store + JSON HTTP API + vanilla HTML/CSS/JS dashboard:
+
+- `comm_service.py`, `comm_http.py`, `test_comm_service.py`, `test_comm_http.py`, `web/`
+- One-command test run: `python3 -m unittest test_queue_audit test_queue_audit_v2 test_comm_service test_comm_http`
+- Documentation and honest security limits (HMAC signing; encryption not implemented in stdlib): [`docs/FULL_STACK_BUILD.md`](docs/FULL_STACK_BUILD.md)
 
 ## Licence
 
