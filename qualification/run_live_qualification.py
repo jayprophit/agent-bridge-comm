@@ -49,12 +49,13 @@ def call(url, method="GET", body=None, token=None, context=None, timeout=10):
         except Exception: payload = {}
         return e.code, payload
 
-def start_server(port, db, cert, key, token, secret):
+def start_server(port, db, cert, key, token, secret, extra_args=None, extra_env=None):
     env = dict(os.environ, COMM_API_TOKEN=token, COMM_SIGNING_SECRET=secret)
-    p = subprocess.Popen([sys.executable, "comm_http.py", "--db", db, "--host", "127.0.0.1",
-                          "--port", str(port), "--web", "web", "--tls-cert", cert, "--tls-key", key,
-                          "--rate-limit", "500"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    return p
+    if extra_env: env.update(extra_env)
+    cmd = [sys.executable, "comm_http.py", "--db", db, "--host", "127.0.0.1",
+           "--port", str(port), "--web", "web", "--tls-cert", cert, "--tls-key", key,
+           "--rate-limit", "500"] + list(extra_args or [])
+    return subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
 def wait_ready(url, context, timeout=20):
     end = time.time() + timeout
@@ -149,6 +150,39 @@ def main():
                 proc2.terminate()
                 try: proc2.wait(timeout=10)
                 except subprocess.TimeoutExpired: proc2.kill(); proc2.wait()
+            # encrypted-storage live operation (AES-256-GCM via cryptography)
+            import base64, sqlite3
+            enc_db = os.path.join(td, "enc.sqlite3")
+            enc_port = free_port()
+            enc_base = f"https://localhost:{enc_port}"
+            ckey = base64.b64encode(os.urandom(32)).decode()
+            keys_json = json.dumps({"k1": ckey})
+            ep = start_server(enc_port, enc_db, cert, key, token, secret,
+                              ["--encryption-required", "--crypto-active-key", "k1"],
+                              {"COMM_CRYPTO_KEYS": keys_json})
+            try:
+                ok_ready = wait_ready(enc_base, ctx)
+                check("encrypted_server_ready", ok_ready)
+                st, h = call(enc_base + "/api/health", context=ctx)
+                check("encrypted_health_provider", st == 200 and h.get("service", {}).get("encryption") == "vetted_crypto_available", h.get("service", {}).get("encryption"))
+                marker = "never-plaintext-marker-" + os.urandom(4).hex()
+                st, sr = call(enc_base + "/api/messages", "POST",
+                              {"sender": "pi", "recipient": "kai", "act": "REPORT", "payload": {"secret": marker}},
+                              token=token, context=ctx)
+                check("encrypted_send", st == 201 and sr.get("ok"), sr)
+                st, ib = call(enc_base + "/api/inbox?recipient=kai", token=token, context=ctx)
+                got = ib.get("messages", [{}])[0].get("payload", {}).get("secret") if ib.get("messages") else None
+                check("encrypted_roundtrip", st == 200 and got == marker, got == marker)
+                con = sqlite3.connect(enc_db)
+                row = con.execute("SELECT payload, payload_enc FROM messages").fetchone()
+                con.close()
+                check("plaintext_not_stored", row is not None and row[0] == "null" and row[1] and marker not in row[1], "ciphertext stored" if row else "no row")
+                rawdb = open(enc_db, "rb").read()
+                check("plaintext_absent_from_db_file", marker.encode() not in rawdb, len(rawdb))
+            finally:
+                ep.terminate()
+                try: ep.wait(timeout=10)
+                except subprocess.TimeoutExpired: ep.kill(); ep.wait()
         finally:
             if proc.poll() is None:
                 proc.terminate()

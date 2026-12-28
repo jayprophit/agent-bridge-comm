@@ -21,17 +21,23 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install test dependencies (free public runners)
+      - name: Install test dependencies (free public runners, pinned)
+        shell: bash
         run: |
+          set -euo pipefail
           python -m pip install --upgrade pip
-          python -m pip install cryptography playwright
+          python -m pip install "cryptography==44.0.1" "playwright==1.51.0"
           python -m playwright install --with-deps chromium
       - name: Unit, security, recovery and crypto tests
+        shell: bash
         run: |
+          set -euo pipefail
           mkdir -p evidence
           python -m unittest test_queue_audit test_queue_audit_v2 test_comm_service test_comm_http test_comm_security test_comm_recovery test_comm_crypto 2>&1 | tee evidence/unittest.log
-      - name: Live HTTPS server, recovery and browser qualification
+      - name: Live HTTPS server, recovery, encryption and browser qualification
+        shell: bash
         run: |
+          set -euo pipefail
           python qualification/run_live_qualification.py 2>&1 | tee evidence/live_qualification.log
       - name: Upload qualification evidence
         if: always()

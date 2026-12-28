@@ -225,13 +225,32 @@ def main(argv=None) -> int:
     ap.add_argument("--tls-cert", default="")
     ap.add_argument("--tls-key", default="")
     ap.add_argument("--rate-limit", type=int, default=120)
+    ap.add_argument("--encryption-required", action="store_true")
+    ap.add_argument("--crypto-keys-env", default="COMM_CRYPTO_KEYS")
+    ap.add_argument("--crypto-active-key", default="")
     args = ap.parse_args(argv)
     token = os.environ.get(args.token_env, "")
     if not token:
         print("Refusing to start: API token env not set.", file=sys.stderr)
         return 2
     secret = os.environ.get(args.secret_env) or None
-    service = CommService(args.db, secret=secret)
+    crypto = None
+    keys_env = os.environ.get(args.crypto_keys_env, "")
+    if args.encryption_required and not keys_env:
+        print("Refusing to start: encryption required but crypto keys env missing.", file=sys.stderr)
+        return 2
+    if keys_env:
+        import base64
+        from comm_crypto import CryptoProvider
+        try:
+            raw = json.loads(keys_env)
+            keys = {str(k): base64.b64decode(str(v), validate=True) for k, v in raw.items()}
+            crypto = CryptoProvider(keys, active_key_id=args.crypto_active_key or None)
+        except Exception as e:
+            print("Invalid crypto key configuration: " + str(e)[:120], file=sys.stderr)
+            return 2
+    service = CommService(args.db, secret=secret, crypto=crypto,
+                          require_encryption=args.encryption_required)
     from comm_service import RateLimiter
     server = make_server(args.host, args.port, service, token, args.web, RateLimiter(args.rate_limit))
     if args.tls_cert or args.tls_key:

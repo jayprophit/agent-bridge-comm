@@ -53,12 +53,12 @@ class CryptoProvider:
             if require_available:
                 raise CryptoUnavailable("cryptography package unavailable; refusing to downgrade encryption")
         self._keys: dict[str, bytes] = {}
+        self._revoked: set[str] = set()
         for kid, key in (keys or {}).items():
             self.add_key(kid, key)
         self.active_key_id = active_key_id or next(iter(self._keys), None)
         if self.active_key_id is not None and self.active_key_id not in self._keys:
             raise CryptoError("unknown active_key_id")
-        self._revoked: set[str] = set()
 
     def _require(self) -> None:
         if not CRYPTO_AVAILABLE:
