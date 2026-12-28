@@ -21,12 +21,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install test dependencies (free public runners, pinned)
+      - name: Install test dependencies (free public runners) and record versions
         shell: bash
         run: |
           set -euo pipefail
+          mkdir -p evidence
           python -m pip install --upgrade pip
-          python -m pip install "cryptography==44.0.1" "playwright==1.51.0"
+          python -m pip install cryptography playwright
+          python -m pip freeze > evidence/pip-freeze.txt
           python -m playwright install --with-deps chromium
       - name: Unit, security, recovery and crypto tests
         shell: bash
