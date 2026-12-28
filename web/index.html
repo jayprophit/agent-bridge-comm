@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent-Bridge-Comm Console</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<header>
+  <h1>Agent-Bridge-Comm</h1>
+  <span id="health" class="badge">checking…</span>
+</header>
+<main>
+  <section class="card">
+    <h2>API access</h2>
+    <label>Bearer token <input id="token" type="password" autocomplete="off" placeholder="COMM_API_TOKEN"></label>
+    <button id="saveToken">Use token</button>
+    <span class="muted">Stored in sessionStorage only.</span>
+  </section>
+
+  <section class="card">
+    <h2>Send message</h2>
+    <form id="sendForm">
+      <label>From <input id="sender" value="pi" required></label>
+      <label>To <input id="recipient" value="kai" required></label>
+      <label>Act
+        <select id="act">
+          <option>INFORM</option><option>REQUEST</option><option>QUERY</option>
+          <option>RESPOND</option><option>PROPOSE</option><option>REPORT</option>
+          <option>ACKNOWLEDGE</option><option>HANDOFF</option><option>CHECKPOINT</option>
+        </select>
+      </label>
+      <label>Payload (text) <textarea id="payload" rows="3" required></textarea></label>
+      <label>Dedupe key (optional) <input id="dedupe"></label>
+      <button type="submit">Send</button>
+    </form>
+    <pre id="sendResult" class="result"></pre>
+  </section>
+
+  <section class="card">
+    <h2>Inbox</h2>
+    <label>Recipient <input id="inboxWho" value="kai"> <button id="loadInbox">Load</button></label>
+    <button id="deliverBtn">Run delivery pass</button>
+    <div id="inbox"></div>
+  </section>
+
+  <section class="card">
+    <h2>Outbox</h2>
+    <label>Sender <input id="outboxWho" value="pi"> <button id="loadOutbox">Load</button></label>
+    <div id="outbox"></div>
+  </section>
+
+  <section class="card">
+    <h2>Dead letters</h2>
+    <button id="loadDead">Load dead letters</button>
+    <div id="dead"></div>
+  </section>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>
