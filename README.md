@@ -62,6 +62,8 @@ The build specification for the Universal Intelligence Communication Programme �
 
 It is an architectural inventory and build directive, not a claim of implementation or independent qualification.
 
+The dedicated AI-specific extension (AI communication languages, emergent languages, direct AI communication without human language, Batches 28–35 and proposed native ecosystem languages) is in [`docs/UNIVERSAL_AI_LANGUAGE_EMERGENT_COMMUNICATION_EXTENSION.md`](docs/UNIVERSAL_AI_LANGUAGE_EMERGENT_COMMUNICATION_EXTENSION.md).
+
 ## Licence
 
 Copyright © 2026 Jonathan Powell.
