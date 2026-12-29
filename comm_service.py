@@ -122,6 +122,9 @@ class CommService:
         self.max_attempts = max_attempts
         self.clock = clock or (lambda: time.time())
         self._lock = threading.RLock()
+        # Compatibility shorthand is local to the first claim generation only.
+        # Bound the cache; evicted or reissued claims require explicit tokens.
+        self._execution_claims: dict[str,str] = {}
         self.keys: dict[str, str] = {}
         if keys:
             if not all(isinstance(k, str) and k and isinstance(v, str) and v for k, v in keys.items()):
@@ -185,6 +188,11 @@ class CommService:
         ex_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(executions)")}
         if "lease_until" not in ex_cols:
             self._conn.execute("ALTER TABLE executions ADD COLUMN lease_until REAL")
+        if "claim_id" not in ex_cols:
+            self._conn.execute("ALTER TABLE executions ADD COLUMN claim_id TEXT")
+        if "generation" not in ex_cols:
+            self._conn.execute("ALTER TABLE executions ADD COLUMN generation INTEGER NOT NULL DEFAULT 1")
+        self._conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_execution_claim_id ON executions(claim_id) WHERE claim_id IS NOT NULL")
         self._conn.execute("""CREATE TABLE IF NOT EXISTS revoked_keys (
             key_id TEXT PRIMARY KEY, revoked_at REAL NOT NULL)""")
         self._conn.execute("""CREATE TABLE IF NOT EXISTS audit_anchors (
@@ -193,10 +201,15 @@ class CommService:
         self._conn.execute("""CREATE TABLE IF NOT EXISTS execution_acceptance (
             execution_key TEXT PRIMARY KEY, status TEXT NOT NULL,
             evidence TEXT NOT NULL, reviewer TEXT NOT NULL, updated_at REAL NOT NULL)""")
+        ac_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(execution_acceptance)")}
+        if "execution_generation" not in ac_cols:
+            self._conn.execute("ALTER TABLE execution_acceptance ADD COLUMN execution_generation INTEGER NOT NULL DEFAULT 0")
+        if "execution_claim_id" not in ac_cols:
+            self._conn.execute("ALTER TABLE execution_acceptance ADD COLUMN execution_claim_id TEXT")
         self._conn.execute("""CREATE TABLE IF NOT EXISTS rate_events (
             agent_id TEXT NOT NULL, ts REAL NOT NULL)""")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_rate ON rate_events(agent_id, ts)")
-        self._conn.execute("UPDATE schema_version SET version=5")
+        self._conn.execute("UPDATE schema_version SET version=6")
 
     def close(self) -> None:
         self._conn.close()
@@ -801,101 +814,245 @@ class CommService:
             dst.close()
         return {"ok": True, "destination": destination, "bytes": os.path.getsize(destination)}
 
+    def _execution_deadline(self, lease_seconds):
+        now = _finite_timestamp(self.clock())
+        duration = self.lease_seconds if lease_seconds is None else _finite_timestamp(lease_seconds)
+        deadline = now + duration
+        if duration <= 0 or not math.isfinite(deadline) or deadline <= now:
+            raise ServiceError("invalid execution lease interval")
+        return now, deadline
+
+    def _matches_execution_claim(self, execution_key, row, supplied, *, legacy=False):
+        actual = row["claim_id"]
+        if actual is None:
+            # Retained pre-v6 claims can only be explicitly reconciled from
+            # uncertain; never start or complete them through a worker call.
+            return legacy and supplied is None
+        expected = supplied
+        if expected is None and row["generation"] == 1:
+            expected = self._execution_claims.get(execution_key)
+        return (isinstance(expected, str) and expected.isascii()
+                and isinstance(actual, str) and actual.isascii()
+                and hmac.compare_digest(expected, actual))
+
     def claim_execution(self, execution_key: str, message_id: str,
                         lease_seconds: float | None = None) -> dict[str, Any]:
-        """Atomic exactly-once execution claim with lease; uncertain claims block re-run."""
+        """Claim a local execution generation, not an exactly-once external effect."""
         _check_text("execution_key", execution_key); _check_text("message_id", message_id)
-        now = self.clock()
-        lease = self.lease_seconds if lease_seconds is None else float(lease_seconds)
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
+                now, deadline = self._execution_deadline(lease_seconds)
                 existing = self._conn.execute("SELECT * FROM executions WHERE execution_key=?", (execution_key,)).fetchone()
                 if existing is not None:
-                    self._conn.execute("COMMIT")
-                    return {"claimed": False, "status": existing["status"],
-                            "message_id": existing["message_id"]}
-                self._conn.execute(
-                    "INSERT INTO executions(execution_key,message_id,status,created_at,updated_at,lease_until) VALUES(?,?,?,?,?,?)",
-                    (execution_key, message_id, "claimed", now, now, now + lease))
-                self._audit_tx("execution_claimed", {"execution_key": execution_key, "message_id": message_id})
+                    if existing["message_id"] != message_id:
+                        self._conn.execute("COMMIT")
+                        return {"claimed": False, "status": "conflict"}
+                    if existing["status"] != "retry_ready":
+                        self._conn.execute("COMMIT")
+                        return {"claimed": False, "status": existing["status"], "message_id": message_id}
+                    generation = existing["generation"] + 1
+                    if not 2 <= generation <= MAX_SEQUENCE:
+                        raise ServiceError("execution generation exhausted")
+                    claim_id = secrets.token_hex(16)
+                    self._conn.execute(
+                        "UPDATE executions SET status='claimed', updated_at=?, lease_until=?, claim_id=?, generation=? "
+                        "WHERE execution_key=? AND status='retry_ready'",
+                        (now, deadline, claim_id, generation, execution_key))
+                else:
+                    generation = 1
+                    claim_id = secrets.token_hex(16)
+                    self._conn.execute(
+                        "INSERT INTO executions(execution_key,message_id,status,created_at,updated_at,lease_until,claim_id,generation) "
+                        "VALUES(?,?,?,?,?,?,?,?)",
+                        (execution_key, message_id, "claimed", now, now, deadline, claim_id, generation))
+                self._audit_tx("execution_claimed", {"execution_key": execution_key, "message_id": message_id,
+                                                      "generation": generation})
                 self._conn.execute("COMMIT")
-                return {"claimed": True, "status": "claimed", "message_id": message_id}
+                if generation == 1:
+                    if len(self._execution_claims) >= 4096:
+                        self._execution_claims.pop(next(iter(self._execution_claims)))
+                    self._execution_claims[execution_key] = claim_id
+                else:
+                    self._execution_claims.pop(execution_key, None)
+                return {"claimed": True, "status": "claimed", "message_id": message_id,
+                        "claim_id": claim_id, "generation": generation}
             except Exception:
-                self._conn.execute("ROLLBACK"); raise
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
 
-    def start_execution(self, execution_key: str, lease_seconds: float | None = None) -> bool:
-        now = self.clock()
-        lease = self.lease_seconds if lease_seconds is None else float(lease_seconds)
-        cur = self._conn.execute(
-            "UPDATE executions SET status='running', updated_at=?, lease_until=? WHERE execution_key=? AND status='claimed'",
-            (now, now + lease, execution_key))
-        if cur.rowcount == 1:
-            self.audit("execution_started", {"execution_key": execution_key})
-        return cur.rowcount == 1
+    def start_execution(self, execution_key: str, lease_seconds: float | None = None,
+                        *, claim_id: str | None = None) -> bool:
+        _check_text("execution_key", execution_key)
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                now, deadline = self._execution_deadline(lease_seconds)
+                row = self._conn.execute("SELECT * FROM executions WHERE execution_key=?", (execution_key,)).fetchone()
+                if (row is None or row["status"] != "claimed" or row["lease_until"] is None
+                        or row["lease_until"] <= now
+                        or not self._matches_execution_claim(execution_key, row, claim_id)):
+                    self._conn.execute("COMMIT")
+                    return False
+                self._conn.execute("UPDATE executions SET status='running', updated_at=?, lease_until=? WHERE execution_key=?",
+                                   (now, deadline, execution_key))
+                self._audit_tx("execution_started", {"execution_key": execution_key, "generation": row["generation"]})
+                self._conn.execute("COMMIT")
+                return True
+            except Exception:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
 
     def reconcile_executions(self, now: float | None = None) -> list[dict[str, Any]]:
-        """Mark expired claimed/running execution leases as uncertain (S017)."""
-        t = self.clock() if now is None else float(now)
+        """Mark expired active generations uncertain; block blind replay."""
+        t = _finite_timestamp(self.clock() if now is None else now)
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 rows = list(self._conn.execute(
-                    "SELECT execution_key, message_id, status FROM executions WHERE status IN ('claimed','running') AND lease_until IS NOT NULL AND lease_until<=?",
-                    (t,)))
+                    "SELECT execution_key,message_id,status,generation,claim_id FROM executions "
+                    "WHERE status IN ('claimed','running') AND lease_until IS NOT NULL AND lease_until<=?", (t,)))
                 for r in rows:
-                    self._conn.execute(
-                        "UPDATE executions SET status='uncertain', updated_at=? WHERE execution_key=?",
-                        (t, r["execution_key"]))
-                    self._audit_tx("execution_uncertain", {"execution_key": r["execution_key"]})
+                    self._conn.execute("UPDATE executions SET status='uncertain', updated_at=? WHERE execution_key=?",
+                                       (t, r["execution_key"]))
+                    self._audit_tx("execution_uncertain", {"execution_key": r["execution_key"],
+                                                           "generation": r["generation"]})
                 self._conn.execute("COMMIT")
                 return [{"execution_key": r["execution_key"], "message_id": r["message_id"],
-                         "previous_status": r["status"], "status": "uncertain"} for r in rows]
+                         "previous_status": r["status"], "status": "uncertain",
+                         "generation": r["generation"], "claim_id": r["claim_id"]} for r in rows]
             except Exception:
-                self._conn.execute("ROLLBACK"); raise
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
 
-    def resolve_uncertain_execution(self, execution_key: str, outcome: str) -> bool:
+    def resolve_uncertain_execution(self, execution_key: str, outcome: str,
+                                    *, expected_claim_id: str | None = None) -> bool:
+        _check_text("execution_key", execution_key)
         if outcome not in ("completed", "failed", "retry"):
             raise ServiceError("invalid outcome")
-        now = self.clock()
-        if outcome == "retry":
-            cur = self._conn.execute("DELETE FROM executions WHERE execution_key=? AND status='uncertain'", (execution_key,))
-        else:
-            cur = self._conn.execute(
-                "UPDATE executions SET status=?, updated_at=?, lease_until=NULL WHERE execution_key=? AND status='uncertain'",
-                (outcome, now, execution_key))
-        if cur.rowcount == 1:
-            self.audit("execution_resolved", {"execution_key": execution_key, "outcome": outcome})
-        return cur.rowcount == 1
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute("SELECT * FROM executions WHERE execution_key=?", (execution_key,)).fetchone()
+                if (row is None or row["status"] != "uncertain"
+                        or not self._matches_execution_claim(execution_key, row, expected_claim_id, legacy=True)):
+                    self._conn.execute("COMMIT")
+                    return False
+                now = self.clock()
+                if outcome == "retry":
+                    # Keep the original key/message/generation. A fresh claim
+                    # must increment it and get a different token.
+                    self._conn.execute("UPDATE executions SET status='retry_ready', updated_at=?, lease_until=NULL,"
+                                       "claim_id=NULL WHERE execution_key=?", (now, execution_key))
+                else:
+                    self._conn.execute("UPDATE executions SET status=?, updated_at=?, lease_until=NULL WHERE execution_key=?",
+                                       (outcome, now, execution_key))
+                self._audit_tx("execution_resolved", {"execution_key": execution_key, "outcome": outcome,
+                                                       "generation": row["generation"]})
+                self._conn.execute("COMMIT")
+                if outcome == "retry":
+                    self._execution_claims.pop(execution_key,None)
+                return True
+            except Exception:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
 
-    def finish_execution(self, execution_key: str, status: str = "completed") -> bool:
+    def finish_execution(self, execution_key: str, status: str = "completed",
+                         *, claim_id: str | None = None) -> bool:
+        _check_text("execution_key", execution_key)
         if status not in ("completed", "failed"):
             raise ServiceError("invalid execution status")
-        cur = self._conn.execute(
-            "UPDATE executions SET status=?, updated_at=?, lease_until=NULL WHERE execution_key=? AND status IN ('claimed','running')",
-            (status, self.clock(), execution_key))
-        return cur.rowcount == 1
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                now = _finite_timestamp(self.clock())
+                row = self._conn.execute("SELECT * FROM executions WHERE execution_key=?", (execution_key,)).fetchone()
+                if (row is None or row["status"] not in ("claimed", "running")
+                        or row["lease_until"] is None or row["lease_until"] <= now
+                        or not self._matches_execution_claim(execution_key, row, claim_id)):
+                    self._conn.execute("COMMIT")
+                    return False
+                self._conn.execute("UPDATE executions SET status=?, updated_at=?, lease_until=NULL WHERE execution_key=?",
+                                   (status, now, execution_key))
+                self._audit_tx("execution_finished", {"execution_key": execution_key, "status": status,
+                                                       "generation": row["generation"]})
+                self._conn.execute("COMMIT")
+                return True
+            except Exception:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
 
     def get_execution(self, execution_key: str) -> dict[str, Any] | None:
-        r = self._conn.execute("SELECT * FROM executions WHERE execution_key=?", (execution_key,)).fetchone()
-        return dict(r) if r else None
+        with self._lock:
+            r = self._conn.execute("SELECT * FROM executions WHERE execution_key=?", (execution_key,)).fetchone()
+            return dict(r) if r else None
 
-    def record_acceptance(self, execution_key: str, status: str, evidence: str, reviewer: str) -> dict[str, Any]:
+    def record_acceptance(self, execution_key: str, status: str, evidence: str, reviewer: str,
+                          *, expected_claim_id: str | None = None) -> dict[str, Any]:
+        """Record local evidence, not authenticated independent acceptance."""
         if status not in ("pending", "passed", "failed"):
             raise ServiceError("invalid acceptance status")
+        _check_text("execution_key", execution_key)
         _check_text("evidence", evidence, 500); _check_text("reviewer", reviewer)
-        if self.get_execution(execution_key) is None:
-            return {"ok": False, "error": "EXECUTION_NOT_FOUND"}
-        self._conn.execute(
-            "INSERT OR REPLACE INTO execution_acceptance(execution_key,status,evidence,reviewer,updated_at) VALUES(?,?,?,?,?)",
-            (execution_key, status, evidence, reviewer, self.clock()))
-        self.audit("acceptance_recorded", {"execution_key": execution_key, "status": status,
-                                           "reviewer": reviewer, "evidence": evidence})
-        return {"ok": True, "execution_key": execution_key, "status": status}
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute("SELECT * FROM executions WHERE execution_key=?", (execution_key,)).fetchone()
+                if row is None:
+                    self._conn.execute("COMMIT")
+                    return {"ok": False, "error": "EXECUTION_NOT_FOUND"}
+                if ((status == "passed" and row["status"] != "completed")
+                        or (status == "failed" and row["status"] not in ("completed","failed"))):
+                    self._conn.execute("COMMIT")
+                    return {"ok": False, "error": "EXECUTION_NOT_COMPLETED"}
+                if status in ("passed","failed") and row["claim_id"] is None:
+                    self._conn.execute("COMMIT")
+                    return {"ok": False, "error": "EXECUTION_CLAIM_UNBOUND"}
+                if (row["status"] in ("uncertain","retry_ready")
+                        or not self._matches_execution_claim(execution_key,row,expected_claim_id,legacy=True)):
+                    self._conn.execute("COMMIT")
+                    return {"ok": False, "error": "EXECUTION_CLAIM_MISMATCH"}
+                self._conn.execute(
+                    "INSERT INTO execution_acceptance(execution_key,status,evidence,reviewer,updated_at,execution_generation,execution_claim_id) "
+                    "VALUES(?,?,?,?,?,?,?) ON CONFLICT(execution_key) DO UPDATE SET status=excluded.status,evidence=excluded.evidence,"
+                    "reviewer=excluded.reviewer,updated_at=excluded.updated_at,execution_generation=excluded.execution_generation,"
+                    "execution_claim_id=excluded.execution_claim_id",
+                    (execution_key, status, evidence, reviewer, self.clock(), row["generation"], row["claim_id"]))
+                self._audit_tx("acceptance_recorded", {"execution_key": execution_key, "status": status,
+                                                       "reviewer": reviewer, "evidence": evidence,
+                                                       "generation": row["generation"]})
+                self._conn.execute("COMMIT")
+                return {"ok": True, "execution_key": execution_key, "status": status,
+                        "generation": row["generation"]}
+            except Exception:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
 
     def get_acceptance(self, execution_key: str) -> dict[str, Any] | None:
-        r = self._conn.execute("SELECT * FROM execution_acceptance WHERE execution_key=?", (execution_key,)).fetchone()
-        return dict(r) if r else None
+        with self._lock:
+            # One SQL read binds classification to the same execution snapshot.
+            row = self._conn.execute(
+                "SELECT a.*,e.status AS _execution_status,e.generation AS _current_generation,"
+                "e.claim_id AS _current_claim_id FROM execution_acceptance a "
+                "LEFT JOIN executions e ON a.execution_key=e.execution_key WHERE a.execution_key=?",
+                (execution_key,)).fetchone()
+            if row is None:
+                return None
+            out = dict(row)
+            execution_status = out.pop("_execution_status")
+            current_generation = out.pop("_current_generation")
+            current_claim = out.pop("_current_claim_id")
+            out["current_generation_matches"] = bool(
+                execution_status and execution_status not in ("uncertain","retry_ready")
+                and current_claim is not None and current_generation == out["execution_generation"]
+                and current_claim == out["execution_claim_id"])
+            return out
 
     def health(self) -> dict[str, Any]:
         counts = {r["status"]: r["count"] for r in self._conn.execute(

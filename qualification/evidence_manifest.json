@@ -1,6 +1,6 @@
 {
  "unittest": {
-  "min_tests": 95,
+  "min_tests": 103,
   "max_failures": 0,
   "max_errors": 0,
   "allowed_skips": [
@@ -21,7 +21,7 @@
    "v2_expiring_send", "v2_signed_metadata", "metadata_replay_conflict",
    "duplicate_json_rejected", "v2_signature_survives_restart",
    "v2_ack_requires_signature", "v2_ack_exact_signature",
-   "bounded_inbox_page", "inbox_sweep_highwater", "inbox_ambiguous_query_rejected", "delivery_schema_v5", "delivery_lease_fields_cleared"
+   "bounded_inbox_page", "inbox_sweep_highwater", "inbox_ambiguous_query_rejected", "execution_schema_v6", "delivery_lease_fields_cleared"
   ]
  },
  "browser": {"require_ok": true, "require_message_visible": true, "forbid_overflow": true, "require_no_page_errors": true},

@@ -33,8 +33,9 @@ class RecoveryTests(unittest.TestCase):
         again = self.svc.claim_execution("exec-1", "msg-1")
         self.assertFalse(again["claimed"]); self.assertEqual(again["status"], "uncertain")
         self.assertTrue(self.svc.resolve_uncertain_execution("exec-1", "retry"))
-        self.assertTrue(self.svc.claim_execution("exec-1", "msg-1")["claimed"])
-        self.assertTrue(self.svc.finish_execution("exec-1", "completed"))
+        reissued = self.svc.claim_execution("exec-1", "msg-1")
+        self.assertTrue(reissued["claimed"])
+        self.assertTrue(self.svc.finish_execution("exec-1", "completed", claim_id=reissued["claim_id"]))
 
     def test_delivery_ack_execution_acceptance_are_separate_states(self):
         r = self.svc.send("pi", "kai", "REPORT", {"x": 1})
@@ -109,7 +110,7 @@ class RecoveryTests(unittest.TestCase):
             con.commit(); con.close()
             svc = CommService(p, secret="s")
             try:
-                self.assertEqual(svc.health()["schema_version"], 5)
+                self.assertEqual(svc.health()["schema_version"], 6)
                 cols = {r["name"] for r in svc._conn.execute("PRAGMA table_info(messages)")}
                 self.assertTrue({"key_id", "expires_at", "lease_owner", "lease_until", "lease_id"} <= cols)
                 self.assertIsNotNone(svc.get("old-1"))
