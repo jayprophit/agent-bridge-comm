@@ -63,3 +63,25 @@ Requirement IDs `ABCOMM-REQ-B01` … `ABCOMM-REQ-B35`. Machine-readable source: 
 - Flags: security_qualified, independently_verified, functionally_accepted are 0/35 — no independent acceptance exists yet.
 - Acoustic (B29) is simulation only; hardware qualification requires explicit owner consent and microphone/speaker access.
 - Agent-Bridge PR #9/#10/#11 branches are not yet merged; 'tested' means local or CI tests on the branch, not merged runtime.
+
+
+## Scoped qualification addendum (29 December, 19:52 UTC snapshot)
+
+The original 35-row crosswalk above is preserved as a broad-requirement baseline,
+not a current per-mechanism inventory. See
+[scoped_qualification_overlay.v1.json](../requirements/scoped_qualification_overlay.v1.json)
+for exact current evidence: merged signed-wire v2, candidate bounded pages,
+delivery and execution claim fences, and the paired Bridge transport/review
+qualification. Each entry states whether merged/postmerge-tested, hosted
+candidate, stacked candidate or targeted-only and pins its evidence where
+available. These checks qualify specific mechanisms, not every item in the
+corresponding batch; counts overlap across candidates and must not be summed.
+
+The addendum deliberately does not promote the 35 broad flags: a local
+loopback Bridge/Comm test is not full cross-project interoperability; bounded
+responses are not a throughput benchmark; synthetic reviewer cycles and
+hosted CI do not establish independent acceptance or production deployment.
+The missing project adapters and operational qualification remain separately
+tracked. Reconcile the exact overlay on later merges rather than re-labeling
+the historical table. The overlay test verifies the unchanged baseline digest,
+valid scoped IDs and the absence of independent/functionally accepted claims.

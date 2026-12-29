@@ -1,0 +1,212 @@
+{
+  "schema": "agent-bridge-comm.scoped-qualification-overlay/v1",
+  "as_of": "2026-12-29T19:52:00Z",
+  "base_crosswalk_sha256": "b889c243da05e87b20d43e49f95b8f37ce92ad0cceb17a1d7d1c6d564cf6b0c1",
+  "broad_flags_unchanged": true,
+  "records": [
+    {
+      "repo": "jayprophit/agent-bridge-comm",
+      "pr": 61,
+      "head": "1469530880875b93f385017342ee2d6302546e2f",
+      "tree": "e97b30fe601217d0d5675457a2098b88317e7f9d",
+      "base": "6ba3477463f7a09426f6d2e9614c6f9015964889",
+      "tested_commit": "e89d145a3b2210d8fb37a2885c363624609ec5a2",
+      "stage": "merged_postmerge_tested",
+      "hosted_runs": [
+        52595718206
+      ],
+      "artifact": {
+        "id": 18175904327,
+        "sha256": "d594e82a7797489698dd290523a58777100a00248c449962c0be526c7ed614e4"
+      },
+      "scope_ids": [
+        "ABCOMM-REQ-B01",
+        "ABCOMM-REQ-B03",
+        "ABCOMM-REQ-B04",
+        "ABCOMM-REQ-B05"
+      ],
+      "tests": {
+        "unit_pass": 81,
+        "unit_expected_skip": 1,
+        "live_pass": 29,
+        "negative_controls_pass": 8
+      },
+      "limitations": "Signed v2 exact identity/expiry/ACK; synthetic loopback HTTPS and encrypted storage. No production connection or independent human review.",
+      "independently_verified": false,
+      "functionally_accepted": false
+    },
+    {
+      "repo": "jayprophit/agent-bridge-comm",
+      "pr": 62,
+      "head": "8bb5c28eca8c687d98054cab405216fcb18ec72d",
+      "tree": "8288bee09df5286437053381b4bfae0a27884628",
+      "base": "e89d145a3b2210d8fb37a2885c363624609ec5a2",
+      "tested_commit": "8c78cb0b7bd65410e499052c447dd18ea9cd5dbd",
+      "stage": "candidate_hosted_tested",
+      "hosted_runs": [
+        52597613546
+      ],
+      "artifact": {
+        "id": 18176519758,
+        "sha256": "cd3e7b4509c0aa0ba578b7e6ffa9faa65ec29c3ab6b7245d58e97a612d45ee93"
+      },
+      "scope_ids": [
+        "ABCOMM-REQ-B03",
+        "ABCOMM-REQ-B04",
+        "ABCOMM-REQ-B05",
+        "ABCOMM-REQ-B14"
+      ],
+      "tests": {
+        "unit_pass": 87,
+        "unit_expected_skip": 1,
+        "live_pass": 32,
+        "negative_controls_pass": 8
+      },
+      "limitations": "Bounded read-only pages and scoped predecode ACL. Byte limit/fairness tests are not throughput benchmarks; candidate not merged as of snapshot.",
+      "independently_verified": false,
+      "functionally_accepted": false
+    },
+    {
+      "repo": "jayprophit/agent-bridge-comm",
+      "pr": 63,
+      "head": "35594bb31780e6063f2fb5075c2bec5404d3c4c9",
+      "tree": "0893dcb303d4a0b6c943f0fb40093c12b865b131",
+      "base": "8bb5c28eca8c687d98054cab405216fcb18ec72d",
+      "tested_commit": "c760abb38fd0301223de5fde6271a075da82b001",
+      "stage": "stacked_candidate_hosted_tested",
+      "hosted_runs": [
+        52598356749
+      ],
+      "artifact": {
+        "id": 18178060867,
+        "sha256": "562b948486cb220276161d7c87609d812aa981926293598c131125fbeba2756f"
+      },
+      "scope_ids": [
+        "ABCOMM-REQ-B03",
+        "ABCOMM-REQ-B04"
+      ],
+      "tests": {
+        "unit_pass": 94,
+        "unit_expected_skip": 1,
+        "live_pass": 34,
+        "negative_controls_pass": 8
+      },
+      "limitations": "Local delivery lease generations; not external exactly-once delivery or operational upgrade.",
+      "independently_verified": false,
+      "functionally_accepted": false
+    },
+    {
+      "repo": "jayprophit/agent-bridge-comm",
+      "pr": 64,
+      "head": "f64c55fa67dce026600b7aadc63aa978887003ec",
+      "tree": "7ed91dd29f09ecee3c194e036187d0d62a189c19",
+      "base": "35594bb31780e6063f2fb5075c2bec5404d3c4c9",
+      "tested_commit": "c7282915cb6ae479c9dcf041cbd26ffcb8a3ea99",
+      "stage": "stacked_candidate_hosted_tested",
+      "hosted_runs": [
+        52598988111
+      ],
+      "artifact": {
+        "id": 18178650180,
+        "sha256": "cd52b3c6de2d2b67b3e4687de35aa8817ad985c40bc83887b9a6a14690070f2d"
+      },
+      "scope_ids": [
+        "ABCOMM-REQ-B03",
+        "ABCOMM-REQ-B04"
+      ],
+      "tests": {
+        "unit_pass": 102,
+        "unit_expected_skip": 1,
+        "live_pass": 34,
+        "negative_controls_pass": 8
+      },
+      "limitations": "Local execution-generation and evidence binding; no actual downstream execution wiring, operational acceptance or independent reviewer.",
+      "independently_verified": false,
+      "functionally_accepted": false
+    },
+    {
+      "repo": "jayprophit/Agent-Bridge",
+      "pr": 21,
+      "head": "5e3cdc29fe1320efc56668e8f638953c8271c4b2",
+      "tree": "33cb717604ec109cac345be2892c758e45207da0",
+      "base": "00d87d193066c7dba6124d9fac93beb2167ad7a5",
+      "tested_commit": "3afdea9216bff3d7a03bbdc2488854c5d60544a0",
+      "stage": "candidate_hosted_tested",
+      "hosted_runs": [
+        52595025999,
+        52595026110,
+        52595026188
+      ],
+      "artifact": null,
+      "scope_ids": [
+        "ABCOMM-REQ-B03",
+        "ABCOMM-REQ-B04",
+        "ABCOMM-REQ-B05",
+        "ABCOMM-REQ-B26"
+      ],
+      "tests": {
+        "local_engineering_pass": 183,
+        "local_tls_config_pass": 11
+      },
+      "limitations": "One real loopback TLS Bridge/Comm pair with synthetic reviewers; other integrations and prior macOS gate remain.",
+      "independently_verified": false,
+      "functionally_accepted": false
+    },
+    {
+      "repo": "jayprophit/Agent-Bridge",
+      "pr": 22,
+      "head": "46bf0982239f514e19b800003f8eb5024bc74807",
+      "tree": "0af7d7cf9be3d85f5551fb2ed605949dab70acb9",
+      "base": "5e3cdc29fe1320efc56668e8f638953c8271c4b2",
+      "tested_commit": null,
+      "stage": "stacked_candidate_transport_tested",
+      "hosted_runs": [
+        52597715448,
+        52597715326
+      ],
+      "artifact": null,
+      "scope_ids": [
+        "ABCOMM-REQ-B03",
+        "ABCOMM-REQ-B05",
+        "ABCOMM-REQ-B14",
+        "ABCOMM-REQ-B26"
+      ],
+      "tests": {
+        "local_engineering_pass": 189,
+        "local_tls_config_pass": 17
+      },
+      "limitations": "Bounded sweep cursor, held-prefix progress, restart; full slow run pending at snapshot. No throughput benchmark or production claim.",
+      "independently_verified": false,
+      "functionally_accepted": false
+    },
+    {
+      "repo": "jayprophit/Agent-Bridge",
+      "pr": 23,
+      "head": "5dbf7427f14c87429bcc87c8cd7f33e46cdca586",
+      "tree": "fab0df360f54764e29a4c878a8adeeb57a240480",
+      "base": "46bf0982239f514e19b800003f8eb5024bc74807",
+      "tested_commit": null,
+      "stage": "stacked_candidate_local_targeted_tested",
+      "hosted_runs": [],
+      "artifact": null,
+      "scope_ids": [
+        "ABCOMM-REQ-B03",
+        "ABCOMM-REQ-B04",
+        "ABCOMM-REQ-B26"
+      ],
+      "tests": {
+        "local_completion_regressions_pass": 10
+      },
+      "limitations": "Final candidate corrects test import after earlier 200-test engineering run and 3 actual synthetic build/test cycles on prior head94888d0; final hosted rerun pending. No independent reviewer or production execution.",
+      "independently_verified": false,
+      "functionally_accepted": false
+    }
+  ],
+  "limitations": [
+    "Each entry is evidence for a bounded mechanism, not completion of an entire batch.",
+    "Repeated tests across dependent candidates overlap; do not add counts or average them into a completion percentage.",
+    "B14 remains a performance/scalability specification: bounded response checks are not benchmarks.",
+    "B26 covers the Bridge/Comm pair only; the six project integrations require separate evidence.",
+    "B06 and B15 are not deployment/operationally accepted; B27 and B35 remain without independent comparative acceptance."
+  ]
+}
