@@ -37,6 +37,13 @@ def _json(status: int, obj) -> tuple[int, dict, bytes]:
                     "Cache-Control": "no-store", **SECURITY_HEADERS}, json.dumps(obj, sort_keys=True).encode("utf-8")
 
 
+def _wire_row(row):
+    """New lease generation is internal SQLite state, not an API credential."""
+    result = dict(row)
+    result.pop("lease_id", None)
+    return result
+
+
 def _authorised(token: str | None, required: str | None) -> bool:
     if not required:
         return False
@@ -173,18 +180,18 @@ def _handle_api(service: CommService, method: str, path: str, query: dict,
                 return _json(403, {"ok": False, "error": "FORBIDDEN"})
             if not ({"admin", "read_all"} & scopes) and agent_id != recipient:
                 return _json(403, {"ok": False, "error": "FORBIDDEN_RECIPIENT"})
-            return _json(200, {"ok": True, "messages": service.inbox(recipient)})
+            return _json(200, {"ok": True, "messages": [_wire_row(r) for r in service.inbox(recipient)]})
         if method == "GET" and path == "/api/outbox":
             sender = (query.get("sender") or [""])[0]
             if not need("read"):
                 return _json(403, {"ok": False, "error": "FORBIDDEN"})
             if not ({"admin", "read_all"} & scopes) and agent_id != sender:
                 return _json(403, {"ok": False, "error": "FORBIDDEN_SENDER"})
-            return _json(200, {"ok": True, "messages": service.outbox(sender)})
+            return _json(200, {"ok": True, "messages": [_wire_row(r) for r in service.outbox(sender)]})
         if method == "GET" and path == "/api/dead":
             if not ({"deliver", "admin", "read_all"} & scopes):
                 return _json(403, {"ok": False, "error": "FORBIDDEN"})
-            return _json(200, {"ok": True, "messages": service.dead_letters()})
+            return _json(200, {"ok": True, "messages": [_wire_row(r) for r in service.dead_letters()]})
         if method == "GET" and path == "/api/sync":
             recipient = (query.get("recipient") or [""])[0]
             if not need("read") or (not ({"admin", "read_all"} & scopes) and agent_id != recipient):
@@ -193,7 +200,9 @@ def _handle_api(service: CommService, method: str, path: str, query: dict,
                 since = int((query.get("since_sequence") or ["0"])[0])
             except ValueError:
                 return _json(400, {"ok": False, "error": "BAD_SINCE"})
-            return _json(200, {"ok": True, **service.sync(recipient, since)})
+            sync = service.sync(recipient, since)
+            sync["messages"] = [_wire_row(r) for r in sync["messages"]]
+            return _json(200, {"ok": True, **sync})
         if method == "GET" and path.startswith("/api/message/"):
             if not need("read"):
                 return _json(403, {"ok": False, "error": "FORBIDDEN"})
@@ -203,7 +212,7 @@ def _handle_api(service: CommService, method: str, path: str, query: dict,
                 return _json(403, {"ok": False, "error": "FORBIDDEN"})
             if row is None:
                 return _json(404, {"ok": False, "error": "NOT_FOUND"})
-            return _json(200, {"ok": True, "message": row, "signature_valid": service.verify(row)})
+            return _json(200, {"ok": True, "message": _wire_row(row), "signature_valid": service.verify(row)})
         if method == "POST" and path == "/api/messages":
             if "send" not in scopes:
                 return _json(403, {"ok": False, "error": "FORBIDDEN"})
