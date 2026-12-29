@@ -37,7 +37,7 @@ def free_port():
     s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
 
 def call(url, method="GET", body=None, token=None, context=None, timeout=10):
-    data = None if body is None else json.dumps(body).encode()
+    data = None if body is None else (body if isinstance(body, bytes) else json.dumps(body).encode())
     headers = {"Content-Type": "application/json"}
     if token: headers["Authorization"] = "Bearer " + token
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
@@ -113,6 +113,22 @@ def main():
             check("inbox_lists_message", st == 200 and len(inbox.get("messages", [])) == 1, inbox.get("count"))
             st, _ = call(base + "/api/message/live-1/ack", "POST", {"recipient": "kai"}, token=token, context=ctx)
             check("acknowledge", st == 200, st)
+            # Strict signed v2 route and metadata exact-replay checks.
+            v2 = dict(msg, message_id="live-v2", signature_version=2, expires_at=time.time()+300,
+                      correlation_id="cycle-1", dedupe_key="live-v2")
+            st, _ = call(base + "/api/messages", "POST", v2, token=token, context=ctx)
+            check("v2_expiring_send", st == 201, st)
+            st, vr = call(base + "/api/message/live-v2", token=token, context=ctx)
+            check("v2_signed_metadata", st == 200 and vr.get("signature_valid") is True
+                  and vr.get("message", {}).get("signature_version") == 2
+                  and vr.get("message", {}).get("expires_at") == v2["expires_at"], st)
+            st, changed = call(base + "/api/messages", "POST", dict(v2, correlation_id="other"),
+                               token=token, context=ctx)
+            check("metadata_replay_conflict", st == 409 and changed.get("error") == "CONFLICT_REPLAY", st)
+            st, bad = call(base + "/api/messages", "POST",
+                           b'{"sender":"pi","sender":"pi","recipient":"kai","act":"REPORT","payload":{}}',
+                           token=token, context=ctx)
+            check("duplicate_json_rejected", st == 400 and bad.get("error") == "BAD_JSON", st)
             # concurrency
             def send_one(i):
                 return call(base + "/api/messages", "POST",
@@ -144,6 +160,16 @@ def main():
                 st, row = call(base + "/api/message/live-1", token=token, context=ctx)
                 check("persistence_after_restart", st == 200 and row.get("message", {}).get("message_id") == "live-1", row.get("message", {}).get("status"))
                 check("signature_valid_after_restart", row.get("signature_valid") is True, row.get("signature_valid"))
+                st, vr = call(base + "/api/message/live-v2", token=token, context=ctx)
+                check("v2_signature_survives_restart", st == 200 and vr.get("signature_valid") is True
+                      and vr.get("message", {}).get("signature_version") == 2, st)
+                st, wrong = call(base + "/api/message/live-v2/ack", "POST", {"recipient":"kai"},
+                                 token=token, context=ctx)
+                check("v2_ack_requires_signature", st == 409 and wrong.get("error") == "ACK_SIGNATURE_MISMATCH", st)
+                st, receipt = call(base + "/api/message/live-v2/ack", "POST",
+                                   {"recipient":"kai", "expected_signature":vr.get("message", {}).get("signature")},
+                                   token=token, context=ctx)
+                check("v2_ack_exact_signature", st == 200 and receipt.get("ok") is True, st)
                 st, sync = call(base + "/api/inbox?recipient=kai", token=token, context=ctx)
                 check("inbox_survives_restart", st == 200 and len(sync.get("messages", [])) >= 16, len(sync.get("messages", [])))
             finally:
