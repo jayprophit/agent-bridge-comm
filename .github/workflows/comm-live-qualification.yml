@@ -30,17 +30,27 @@ jobs:
           python -m pip install "cryptography==51.0.1" "playwright==1.66.1"
           python -m pip freeze > evidence/pip-freeze.txt
           python -m playwright install --with-deps chromium
-      - name: Unit, security, recovery and crypto tests
+      - name: Unit, security, recovery and crypto tests (machine-readable manifest)
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p evidence
-          python -m unittest test_queue_audit test_queue_audit_v2 test_comm_service test_comm_http test_comm_security test_comm_recovery test_comm_crypto 2>&1 | tee evidence/unittest.log
+          python qualification/run_unittest_manifest.py test_queue_audit test_queue_audit_v2 test_comm_service test_comm_http test_comm_security test_comm_recovery test_comm_crypto test_qualification_gate 2>&1 | tee evidence/unittest.log
       - name: Live HTTPS server, recovery, encryption and browser qualification
         shell: bash
         run: |
           set -euo pipefail
           python qualification/run_live_qualification.py 2>&1 | tee evidence/live_qualification.log
+      - name: Qualification gate negative control (injected failures must be rejected)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python qualification/qualification_gate.py --negative-control 2>&1 | tee evidence/negative_control.log
+      - name: Machine-readable qualification gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          python qualification/qualification_gate.py --evidence evidence 2>&1 | tee evidence/gate.log
       - name: Upload qualification evidence
         if: always()
         uses: actions/upload-artifact@v4
