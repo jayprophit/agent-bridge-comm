@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Headless browser dashboard check (Playwright Chromium)."""
 import json, os, sys, time, uuid
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 
 def main():
     url = os.environ.get("QUAL_URL", "https://localhost:8791")
@@ -21,11 +21,13 @@ def main():
             page.click("#saveToken")
             page.fill("#payload", payload)
             page.click("#sendForm button[type=submit]")
-            page.wait_for_function("document.getElementById('sendResult').textContent.includes('\"ok\": true')", timeout=15000)
+            # Locator assertions run without eval in the page's CSP-restricted
+            # execution world and wait for the particular new message.
+            expect(page.locator("#sendResult")).to_contain_text('"ok": true', timeout=15000)
             page.click("#loadInbox")
-            page.wait_for_selector(".msg", timeout=15000)
-            body_text = page.inner_text("#inbox")
-            result["message_visible"] = payload in body_text
+            message = page.locator("#inbox .msg").filter(has_text=payload)
+            expect(message).to_be_visible(timeout=15000)
+            result["message_visible"] = True
             # mobile layout check: no horizontal overflow
             overflow = page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth + 2")
             result["horizontal_overflow"] = bool(overflow)
@@ -33,15 +35,14 @@ def main():
             page.screenshot(path="evidence/dashboard-mobile.png", full_page=True)
             page.set_viewport_size({"width": 1280, "height": 900})
             page.screenshot(path="evidence/dashboard-desktop.png", full_page=True)
-            # acknowledge the sent message via its button if present
-            btn = page.query_selector("#inbox .msg button")
-            if btn:
-                btn.click()
-                page.wait_for_timeout(1000)
-                result["ack_clicked"] = True
+            # Acknowledge this exact message and verify it leaves the inbox.
+            message.get_by_role("button", name="Acknowledge").click()
+            expect(message).to_have_count(0, timeout=15000)
+            result["ack_clicked"] = True
             context.close(); browser.close()
             result["page_errors"] = errors
-            result["ok"] = (result.get("status") == 200 and result["message_visible"] and not overflow and not errors)
+            result["ok"] = (result.get("status") == 200 and result["message_visible"]
+                            and result.get("ack_clicked") is True and not overflow and not errors)
     except Exception as e:
         result["error"] = repr(e)[:300]
     print(json.dumps(result, indent=1))
