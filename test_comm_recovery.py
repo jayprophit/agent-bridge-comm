@@ -33,8 +33,9 @@ class RecoveryTests(unittest.TestCase):
         again = self.svc.claim_execution("exec-1", "msg-1")
         self.assertFalse(again["claimed"]); self.assertEqual(again["status"], "uncertain")
         self.assertTrue(self.svc.resolve_uncertain_execution("exec-1", "retry"))
-        self.assertTrue(self.svc.claim_execution("exec-1", "msg-1")["claimed"])
-        self.assertTrue(self.svc.finish_execution("exec-1", "completed"))
+        reissued = self.svc.claim_execution("exec-1", "msg-1")
+        self.assertTrue(reissued["claimed"])
+        self.assertTrue(self.svc.finish_execution("exec-1", "completed", claim_id=reissued["claim_id"]))
 
     def test_delivery_ack_execution_acceptance_are_separate_states(self):
         r = self.svc.send("pi", "kai", "REPORT", {"x": 1})
@@ -109,9 +110,9 @@ class RecoveryTests(unittest.TestCase):
             con.commit(); con.close()
             svc = CommService(p, secret="s")
             try:
-                self.assertEqual(svc.health()["schema_version"], 4)
+                self.assertEqual(svc.health()["schema_version"], 6)
                 cols = {r["name"] for r in svc._conn.execute("PRAGMA table_info(messages)")}
-                self.assertTrue({"key_id", "expires_at", "lease_owner", "lease_until"} <= cols)
+                self.assertTrue({"key_id", "expires_at", "lease_owner", "lease_until", "lease_id"} <= cols)
                 self.assertIsNotNone(svc.get("old-1"))
                 self.assertEqual(svc.deliver_pending()["delivered"], 1)
             finally: svc.close()
@@ -149,6 +150,244 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
         self.assertTrue(ctx.check_hostname)
         self.assertGreaterEqual(ctx.minimum_version, ssl.TLSVersion.TLSv1_2)
+
+
+class SharedConnectionBoundaryTests(unittest.TestCase):
+    """Direct service callers must not see or mutate another caller's transaction."""
+
+    def _overlap_failed_send(self, operation):
+        import threading
+        entered = threading.Event()
+        release = threading.Event()
+        started = threading.Event()
+        done = threading.Event()
+        results = {}
+        svc = CommService(":memory:", secret="synthetic-key")
+        svc.register_agent("pi", "synthetic-token-123456", ["read"])
+        orig = svc._audit_tx
+
+        def paused(event_type, details):
+            if event_type == "message_queued":
+                entered.set()
+                if not release.wait(3):
+                    raise RuntimeError("test deadline")
+                raise RuntimeError("forced rollback")
+            return orig(event_type, details)
+
+        svc._audit_tx = paused
+
+        def sender():
+            try:
+                svc.send("pi", "kai", "REPORT", {}, message_id="pending", signature_version=2)
+            except Exception as exc:
+                results["send_error"] = type(exc).__name__
+
+        def another():
+            started.set()
+            try:
+                results["other"] = operation(svc)
+            except Exception as exc:
+                results["other_error"] = type(exc).__name__
+            finally:
+                done.set()
+
+        a = threading.Thread(target=sender)
+        b = threading.Thread(target=another)
+        a.start()
+        try:
+            self.assertTrue(entered.wait(2))
+            b.start()
+            self.assertTrue(started.wait(2))
+            crossed_boundary = done.wait(0.1)
+        finally:
+            release.set()
+            a.join(3)
+            if b.ident is not None:
+                b.join(3)
+        try:
+            self.assertFalse(a.is_alive() or b.is_alive())
+            self.assertEqual(results.get("send_error"), "RuntimeError")
+            self.assertIsNone(svc.get("pending"))
+            self.assertFalse(crossed_boundary, "direct call crossed an uncommitted transaction")
+            self.assertNotIn("other_error", results)
+            return svc, results["other"]
+        except Exception:
+            svc.close()
+            raise
+
+    def test_token_rotation_cannot_report_success_then_roll_back(self):
+        svc, result = self._overlap_failed_send(lambda s: s.provision_token("pi"))
+        try:
+            self.assertTrue(result["ok"])
+            self.assertIsNone(svc.authenticate("synthetic-token-123456"))
+            self.assertEqual(svc.authenticate(result["token"])["agent_id"], "pi")
+        finally:
+            svc.close()
+
+    def test_read_does_not_see_uncommitted_pending_message(self):
+        svc, result = self._overlap_failed_send(lambda s: s.get("pending"))
+        try:
+            self.assertIsNone(result)
+        finally:
+            svc.close()
+
+    def test_registration_is_not_nested_in_foreign_transaction(self):
+        svc, result = self._overlap_failed_send(
+            lambda s: s.register_agent("kai", "synthetic-kai-token", ["read"]))
+        try:
+            self.assertTrue(result["ok"])
+            self.assertIsNotNone(svc.authenticate("synthetic-kai-token"))
+            self.assertTrue(svc.verify_audit()["ok"])
+        finally:
+            svc.close()
+
+    def test_revocation_audit_failure_rolls_back(self):
+        svc = CommService(":memory:", secret="synthetic-key")
+        try:
+            svc.register_agent("pi", "synthetic-token-123456", ["read"])
+            orig = svc._audit_tx
+            def fail(event_type, details):
+                if event_type == "agent_revoked":
+                    raise RuntimeError("forced audit failure")
+                return orig(event_type, details)
+            svc._audit_tx = fail
+            with self.assertRaises(RuntimeError):
+                svc.revoke_agent("pi")
+            self.assertFalse(svc._conn.in_transaction)
+            self.assertIsNotNone(svc.authenticate("synthetic-token-123456"))
+            self.assertTrue(svc.send("pi", "kai", "REPORT", {})["ok"])
+        finally:
+            svc.close()
+
+    def test_backup_refuses_existing_sqlite_destination(self):
+        import os
+        import sqlite3
+        import tempfile
+        svc = CommService(":memory:", secret="synthetic-key")
+        try:
+            svc.send("pi", "kai", "REPORT", {"x": 1})
+            with tempfile.TemporaryDirectory() as d:
+                dest = os.path.join(d, "existing.sqlite")
+                db = sqlite3.connect(dest)
+                db.execute("CREATE TABLE keep_me (value TEXT)")
+                db.execute("INSERT INTO keep_me VALUES ('preserve')")
+                db.commit()
+                db.close()
+                with self.assertRaises(ServiceError):
+                    svc.backup(dest)
+                db = sqlite3.connect(dest)
+                try:
+                    self.assertEqual(db.execute("SELECT value FROM keep_me").fetchone()[0], "preserve")
+                finally:
+                    db.close()
+        finally:
+            svc.close()
+
+    def test_prune_audit_failure_rolls_back(self):
+        svc = CommService(":memory:", secret="synthetic-key")
+        try:
+            sent = svc.send("pi", "kai", "REPORT", {})
+            svc.ack(sent["message_id"], "kai")
+            original = svc._audit_tx
+            def fail(event_type, details):
+                if event_type == "acked_pruned":
+                    raise RuntimeError("forced audit failure")
+                return original(event_type, details)
+            svc._audit_tx = fail
+            with self.assertRaises(RuntimeError):
+                svc.prune_acked()
+            self.assertFalse(svc._conn.in_transaction)
+            self.assertEqual(svc.get(sent["message_id"])["status"], "acked")
+        finally:
+            svc.close()
+
+    def test_signing_rotation_failed_audit_keeps_authority(self):
+        svc = CommService(":memory:", secret="synthetic-key")
+        try:
+            original = svc._audit_tx
+            def fail(event_type, details):
+                if event_type in ("signing_key_rotated", "key_revoked"):
+                    raise RuntimeError("forced audit failure")
+                return original(event_type, details)
+            svc._audit_tx = fail
+            with self.assertRaises(RuntimeError):
+                svc.rotate_key("k1", "other-synthetic-key")
+            with self.assertRaises(RuntimeError):
+                svc.revoke_key("k0")
+            self.assertEqual(svc.active_key_id, "k0")
+            self.assertTrue(svc.verify(svc.get(svc.send("pi", "kai", "REPORT", {})["message_id"])))
+            self.assertFalse(svc._conn.in_transaction)
+        finally:
+            svc.close()
+
+    def test_delivery_callback_does_not_hold_service_lock(self):
+        import threading
+        svc = CommService(":memory:", secret="synthetic-key")
+        try:
+            svc.send("pi", "kai", "REPORT", {})
+            observed = []
+            def adapter(row):
+                t = threading.Thread(target=lambda: observed.append(svc.health()["counts"]["delivering"]))
+                t.start()
+                t.join(2)
+                return not t.is_alive()
+            self.assertEqual(svc.deliver_pending(adapter)["delivered"], 1)
+            self.assertEqual(observed, [1])
+        finally:
+            svc.close()
+
+    def test_backup_exclusive_preserves_real_wal_snapshot(self):
+        import os
+        import sqlite3
+        import tempfile
+        import threading
+        with tempfile.TemporaryDirectory() as d:
+            source = os.path.join(d, "source.sqlite")
+            dest = os.path.join(d, "backup.sqlite")
+            svc = CommService(source, secret="synthetic-key")
+            other = CommService(source, secret="synthetic-key")
+            barrier = threading.Barrier(2)
+            results = []
+            try:
+                sent = svc.send("pi", "kai", "REPORT", {"x": 1}, signature_version=2)
+                def run(instance):
+                    barrier.wait()
+                    try:
+                        results.append(instance.backup(dest)["ok"])
+                    except ServiceError:
+                        results.append(False)
+                a, b = threading.Thread(target=run, args=(svc,)), threading.Thread(target=run, args=(other,))
+                a.start()
+                b.start()
+                a.join(5)
+                b.join(5)
+                self.assertFalse(a.is_alive() or b.is_alive())
+                self.assertEqual(sorted(results), [False, True])
+                self.assertFalse(any(p.startswith(".comm-backup-") for p in os.listdir(d)))
+                if os.name == "posix":
+                    self.assertEqual(os.stat(dest).st_mode & 0o777, 0o600)
+                restored = CommService(dest, secret="synthetic-key")
+                try:
+                    row = restored.get(sent["message_id"])
+                    self.assertEqual(row["payload"], {"x": 1})
+                    self.assertTrue(restored.verify(row))
+                    self.assertTrue(restored.verify_audit()["ok"])
+                finally:
+                    restored.close()
+                with self.assertRaises(ServiceError):
+                    svc.backup(source)
+                orphan = os.path.join(d, "sidecar.sqlite")
+                with open(orphan + "-wal", "wb") as f:
+                    f.write(b"preserve")
+                with self.assertRaises(ServiceError):
+                    svc.backup(orphan)
+                self.assertFalse(os.path.exists(orphan))
+                with open(orphan + "-wal", "rb") as f:
+                    self.assertEqual(f.read(), b"preserve")
+            finally:
+                svc.close()
+                other.close()
+
 
 if __name__ == "__main__":
     unittest.main()
