@@ -12,6 +12,7 @@ NOT implemented here (honest):
 from __future__ import annotations
 
 import hashlib
+from functools import wraps
 import hmac
 import json
 import math
@@ -20,6 +21,7 @@ import secrets
 import sqlite3
 import ssl
 import threading
+import tempfile
 import time
 from collections import deque
 from typing import Any, Callable
@@ -36,6 +38,9 @@ ACTS = frozenset({
 SCOPES = frozenset({"read", "read_all", "send", "ack", "deliver", "admin"})
 MAX_FIELD = 200
 MAX_PAYLOAD = 400_000
+MAX_INBOX_PAGE_SIZE = 20
+MAX_INBOX_PAGE_BYTES = 1_500_000
+MAX_SEQUENCE = 2**63 - 1
 
 
 class ServiceError(ValueError):
@@ -71,6 +76,20 @@ def _check_text(name: str, value: Any, limit: int = MAX_FIELD) -> str:
     return value
 
 
+def _serialized(method):
+    """Protect direct callers sharing this service's SQLite connection.
+
+    SQLite serializes statements, not ownership of a transaction on a shared
+    connection. The reentrant lock is also held by the HTTP dispatch boundary.
+    Never use this decorator around calls to an external delivery adapter.
+    """
+    @wraps(method)
+    def guarded(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return guarded
+
+
 class RateLimiter:
     """Sliding-window per-key rate limiter (thread-safe, in-process)."""
     def __init__(self, limit: int = 120, window_s: float = 60.0, clock: Callable[[], float] | None = None):
@@ -104,10 +123,14 @@ class CommService:
             raise ServiceError("invalid max_attempts")
         if type(max_queue) is not int or max_queue <= 0:
             raise ServiceError("invalid max_queue")
-        if not isinstance(lease_seconds, (int, float)) or isinstance(lease_seconds, bool) or lease_seconds <= 0:
+        try:
+            lease_duration = _finite_timestamp(lease_seconds)
+        except ServiceError:
+            raise ServiceError("invalid lease_seconds") from None
+        if lease_duration <= 0:
             raise ServiceError("invalid lease_seconds")
         self.max_queue = max_queue
-        self.lease_seconds = float(lease_seconds)
+        self.lease_seconds = lease_duration
         if require_encryption and crypto is None:
             raise ServiceError("ENCRYPTION_REQUIRED_BUT_NO_PROVIDER")
         self.crypto = crypto
@@ -115,6 +138,9 @@ class CommService:
         self.max_attempts = max_attempts
         self.clock = clock or (lambda: time.time())
         self._lock = threading.RLock()
+        # Compatibility shorthand is local to the first claim generation only.
+        # Bound the cache; evicted or reissued claims require explicit tokens.
+        self._execution_claims: dict[str,str] = {}
         self.keys: dict[str, str] = {}
         if keys:
             if not all(isinstance(k, str) and k and isinstance(v, str) and v for k, v in keys.items()):
@@ -149,10 +175,11 @@ class CommService:
             created_at REAL NOT NULL, updated_at REAL NOT NULL)""")
         cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(messages)")}
         for name, decl in (("key_id", "TEXT"), ("expires_at", "REAL"),
-                           ("lease_owner", "TEXT"), ("lease_until", "REAL"),
+                           ("lease_owner", "TEXT"), ("lease_until", "REAL"), ("lease_id", "TEXT"),
                            ("payload_enc", "TEXT"), ("signature_version", "INTEGER NOT NULL DEFAULT 1")):
             if name not in cols:
                 self._conn.execute(f"ALTER TABLE messages ADD COLUMN {name} {decl}")
+        self._conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_delivery_lease_id ON messages(lease_id) WHERE lease_id IS NOT NULL")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_inbox ON messages(recipient, sequence)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_outbox ON messages(sender, sequence)")
         self._conn.execute("""CREATE TABLE IF NOT EXISTS schema_version (
@@ -177,6 +204,11 @@ class CommService:
         ex_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(executions)")}
         if "lease_until" not in ex_cols:
             self._conn.execute("ALTER TABLE executions ADD COLUMN lease_until REAL")
+        if "claim_id" not in ex_cols:
+            self._conn.execute("ALTER TABLE executions ADD COLUMN claim_id TEXT")
+        if "generation" not in ex_cols:
+            self._conn.execute("ALTER TABLE executions ADD COLUMN generation INTEGER NOT NULL DEFAULT 1")
+        self._conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_execution_claim_id ON executions(claim_id) WHERE claim_id IS NOT NULL")
         self._conn.execute("""CREATE TABLE IF NOT EXISTS revoked_keys (
             key_id TEXT PRIMARY KEY, revoked_at REAL NOT NULL)""")
         self._conn.execute("""CREATE TABLE IF NOT EXISTS audit_anchors (
@@ -185,15 +217,22 @@ class CommService:
         self._conn.execute("""CREATE TABLE IF NOT EXISTS execution_acceptance (
             execution_key TEXT PRIMARY KEY, status TEXT NOT NULL,
             evidence TEXT NOT NULL, reviewer TEXT NOT NULL, updated_at REAL NOT NULL)""")
+        ac_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(execution_acceptance)")}
+        if "execution_generation" not in ac_cols:
+            self._conn.execute("ALTER TABLE execution_acceptance ADD COLUMN execution_generation INTEGER NOT NULL DEFAULT 0")
+        if "execution_claim_id" not in ac_cols:
+            self._conn.execute("ALTER TABLE execution_acceptance ADD COLUMN execution_claim_id TEXT")
         self._conn.execute("""CREATE TABLE IF NOT EXISTS rate_events (
             agent_id TEXT NOT NULL, ts REAL NOT NULL)""")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_rate ON rate_events(agent_id, ts)")
-        self._conn.execute("UPDATE schema_version SET version=4")
+        self._conn.execute("UPDATE schema_version SET version=6")
 
+    @_serialized
     def close(self) -> None:
         self._conn.close()
 
     # --- identity / scopes (ABC-S001/S002) --------------------------------
+    @_serialized
     def register_agent(self, agent_id: str, token: str, scopes: tuple[str, ...] | list[str],
                        expires_at: float | None = None) -> dict[str, Any]:
         _check_text("agent_id", agent_id)
@@ -222,14 +261,20 @@ class CommService:
             self._conn.execute("ROLLBACK")
             raise
 
+    @_serialized
     def revoke_agent(self, agent_id: str) -> bool:
         self._conn.execute("BEGIN IMMEDIATE")
-        cur = self._conn.execute("UPDATE agents SET active=0 WHERE agent_id=?", (agent_id,))
-        if cur.rowcount:
-            self._audit_tx("agent_revoked", {"agent_id": agent_id})
-        self._conn.execute("COMMIT")
-        return cur.rowcount == 1
+        try:
+            cur = self._conn.execute("UPDATE agents SET active=0 WHERE agent_id=?", (agent_id,))
+            if cur.rowcount:
+                self._audit_tx("agent_revoked", {"agent_id": agent_id})
+            self._conn.execute("COMMIT")
+            return cur.rowcount == 1
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
 
+    @_serialized
     def authenticate(self, token: str | None) -> dict[str, Any] | None:
         if not isinstance(token, str) or not token:
             return None
@@ -241,35 +286,60 @@ class CommService:
             return None
         return {"agent_id": row["agent_id"], "scopes": json.loads(row["scopes"])}
 
+    @_serialized
     def provision_token(self, agent_id: str) -> dict[str, Any]:
         """Rotate an agent token and return the new secret once (not stored in plaintext)."""
         _check_text("agent_id", agent_id)
         token = secrets.token_urlsafe(32)
-        cur = self._conn.execute("UPDATE agents SET token_hash=? WHERE agent_id=? AND active=1",
-                                 (_digest(token), agent_id))
-        if cur.rowcount != 1:
-            return {"ok": False, "error": "AGENT_NOT_FOUND_OR_REVOKED"}
-        return {"ok": True, "agent_id": agent_id, "token": token}
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            cur = self._conn.execute("UPDATE agents SET token_hash=? WHERE agent_id=? AND active=1",
+                                     (_digest(token), agent_id))
+            if cur.rowcount != 1:
+                self._conn.execute("COMMIT")
+                return {"ok": False, "error": "AGENT_NOT_FOUND_OR_REVOKED"}
+            self._audit_tx("agent_token_rotated", {"agent_id": agent_id})
+            self._conn.execute("COMMIT")
+            return {"ok": True, "agent_id": agent_id, "token": token}
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
 
     # --- signing with key rotation (ABC-S004 partial) ---------------------
+    @_serialized
     def rotate_key(self, key_id: str, new_secret: str) -> None:
         _check_text("key_id", key_id)
         if not isinstance(new_secret, str) or not new_secret:
             raise ServiceError("invalid secret")
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._conn.execute("DELETE FROM revoked_keys WHERE key_id=?", (key_id,))
+            self._audit_tx("signing_key_rotated", {"key_id": key_id})
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
         self.keys[key_id] = new_secret
         self.active_key_id = key_id
-        self._conn.execute("DELETE FROM revoked_keys WHERE key_id=?", (key_id,))
+        self.secret = new_secret
 
+    @_serialized
     def revoke_key(self, key_id: str) -> dict[str, Any]:
         if not isinstance(key_id, str) or not key_id:
             raise ServiceError("invalid key_id")
-        self._conn.execute("INSERT OR REPLACE INTO revoked_keys(key_id, revoked_at) VALUES(?,?)",
-                           (key_id, self.clock()))
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._conn.execute("INSERT OR REPLACE INTO revoked_keys(key_id, revoked_at) VALUES(?,?)",
+                               (key_id, self.clock()))
+            self._audit_tx("key_revoked", {"key_id": key_id})
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
         self.keys.pop(key_id, None)
         if self.active_key_id == key_id:
             self.active_key_id = next(iter(self.keys), None)
             self.secret = self.keys.get(self.active_key_id) if self.active_key_id else None
-        self.audit("key_revoked", {"key_id": key_id})
         return {"ok": True, "key_id": key_id, "active_key_id": self.active_key_id}
 
     def _sign(self, body: dict[str, Any], key_id: str | None = None) -> str | None:
@@ -305,6 +375,7 @@ class CommService:
         except (KeyError, TypeError, ValueError, UnicodeError, RecursionError):
             return False
 
+    @_serialized
     def verify(self, row: dict[str, Any]) -> bool:
         if not isinstance(row, dict) or not self._payload_matches(row):
             return False
@@ -355,6 +426,7 @@ class CommService:
             "INSERT INTO audit_log(event_type,details,prev_hash,event_hash,created_at) VALUES(?,?,?,?,?)",
             (event_type, det, prev, ev_hash, self.clock()))
 
+    @_serialized
     def audit(self, event_type: str, details: dict[str, Any]) -> None:
         self._conn.execute("BEGIN IMMEDIATE")
         try:
@@ -364,6 +436,7 @@ class CommService:
             self._conn.execute("ROLLBACK")
             raise
 
+    @_serialized
     def anchor_audit(self, label: str = "checkpoint") -> dict[str, Any]:
         _check_text("label", label)
         last = self._conn.execute("SELECT seq, event_hash FROM audit_log ORDER BY seq DESC LIMIT 1").fetchone()
@@ -373,6 +446,7 @@ class CommService:
                            (label, last["seq"], last["event_hash"], self.clock()))
         return {"ok": True, "label": label, "seq": last["seq"], "event_hash": last["event_hash"]}
 
+    @_serialized
     def verify_audit(self) -> dict[str, Any]:
         prev = "GENESIS"
         count = 0
@@ -395,6 +469,7 @@ class CommService:
         return {"ok": True, "events": count, "anchors": len(anchors)}
 
     # --- send / inbox / delivery / ack ------------------------------------
+    @_serialized
     def send(self, sender: str, recipient: str, act: str, payload: Any, *,
              message_id: str | None = None, correlation_id: str | None = None,
              reply_to: str | None = None, dedupe_key: str | None = None,
@@ -493,97 +568,121 @@ class CommService:
 
     def deliver_pending(self, adapter: Callable[[dict[str, Any]], Any] | None = None,
                         worker_id: str | None = None) -> dict[str, int]:
-        """Atomic claim-per-message delivery safe across concurrent workers/connections."""
-        worker = worker_id or f"w-{os.getpid()}"
+        """Claim and commit exact non-expired lease generations.
+
+        An external adapter can have at-least-once side effects: the adapter
+        must provide its own idempotency/reconciliation. These fences protect
+        the SQLite delivery state, not arbitrary external execution.
+        """
+        worker = _check_text("worker_id", worker_id or f"w-{os.getpid()}")
         delivered = failed = 0
-        now = self.clock()
-        candidates = [r["message_id"] for r in self._conn.execute(
-            "SELECT message_id FROM messages WHERE status='queued' AND (expires_at IS NULL OR expires_at>?) ORDER BY sequence",
-            (now,))]
+        with self._lock:
+            now = self.clock()
+            candidates = [r["message_id"] for r in self._conn.execute(
+                "SELECT message_id FROM messages WHERE status='queued' AND "
+                "(expires_at IS NULL OR expires_at>?) ORDER BY sequence", (now,))]
         for mid in candidates:
             with self._lock:
                 self._conn.execute("BEGIN IMMEDIATE")
                 try:
                     r = self._conn.execute("SELECT * FROM messages WHERE message_id=? AND status='queued'",
                                            (mid,)).fetchone()
-                    if r is None:
+                    now = _finite_timestamp(self.clock())
+                    if r is None or (r["expires_at"] is not None and r["expires_at"] <= now):
                         self._conn.execute("COMMIT")
                         continue
-                    if r["expires_at"] is not None and r["expires_at"] <= self.clock():
-                        self._conn.execute("COMMIT")
-                        continue
-                    msg = self._row(r)
+                    expiry = now + self.lease_seconds
+                    if not math.isfinite(expiry) or expiry <= now:
+                        raise ServiceError("invalid lease interval")
+                    lease_id = secrets.token_hex(16)
+                    attempts = r["attempts"] + 1
                     cur = self._conn.execute(
-                        "UPDATE messages SET status='delivering', lease_owner=?, lease_until=?, updated_at=? WHERE message_id=? AND status='queued'",
-                        (worker, self.clock() + self.lease_seconds, self.clock(), mid))
+                        "UPDATE messages SET status='delivering', lease_owner=?, lease_until=?, lease_id=?, updated_at=? "
+                        "WHERE message_id=? AND status='queued'",
+                        (worker, expiry, lease_id, now, mid))
                     self._conn.execute("COMMIT")
                     if cur.rowcount != 1:
                         continue
                 except Exception:
-                    self._conn.execute("ROLLBACK")
+                    if self._conn.in_transaction:
+                        self._conn.execute("ROLLBACK")
                     raise
+
+            # Decode after claiming, so one corrupt row cannot abort all later
+            # candidates. Keep attempts and lease identity separate from the
+            # callback's mutable message object.
             err = None
             try:
+                msg = self._row(r)
                 if not self._payload_matches(msg):
-                    raise ServiceError("MESSAGE_INTEGRITY_FAILED")
-                # Preserve local delivery of historical unsigned v1 records,
-                # but do not pass unverified messages to an external adapter.
-                if msg.get("expires_at") is not None and msg["expires_at"] <= self.clock():
-                    raise ServiceError("MESSAGE_EXPIRED")
-                if adapter is not None and msg.get("signature") is None:
-                    raise ServiceError("MESSAGE_SIGNATURE_REQUIRED")
-                if msg.get("signature") is not None or adapter is not None:
-                    if not self.verify(msg):
-                        raise ServiceError("MESSAGE_SIGNATURE_INVALID")
-                if adapter is not None:
-                    res = adapter(msg)
-                    if res is False:
-                        raise RuntimeError("adapter rejected message")
-            except Exception as e:
-                err = str(e)[:200]
+                    err = "MESSAGE_INTEGRITY_FAILED"
+            except (ServiceError, TypeError, ValueError, UnicodeError, RecursionError):
+                err = "MESSAGE_INTEGRITY_FAILED"
+            if err is None:
+                with self._lock:
+                    t = self.clock()
+                    current = self._conn.execute(
+                        "SELECT 1 FROM messages WHERE message_id=? AND status='delivering' AND lease_id=? "
+                        "AND lease_owner=? AND lease_until>? AND (expires_at IS NULL OR expires_at>?)",
+                        (mid, lease_id, worker, t, t)).fetchone()
+                    if current is None:
+                        err = "DELIVERY_FENCE_LOST"
+                    elif adapter is not None and msg.get("signature") is None:
+                        err = "MESSAGE_SIGNATURE_REQUIRED"
+                    elif (msg.get("signature") is not None or adapter is not None) and not self.verify(msg):
+                        err = "MESSAGE_SIGNATURE_INVALID"
+                if err is None and adapter is not None:
+                    try:
+                        if adapter(msg) is False:
+                            err = "ADAPTER_REJECTED"
+                    except Exception:
+                        # External exception text can contain credentials/data.
+                        err = "ADAPTER_ERROR"
+
             with self._lock:
                 self._conn.execute("BEGIN IMMEDIATE")
                 try:
-                    if err is None:
-                        attempts = msg["attempts"] + 1
-                        upd = self._conn.execute(
-                            "UPDATE messages SET status='delivered', attempts=?, last_error=NULL, lease_owner=NULL, lease_until=NULL, updated_at=? WHERE message_id=? AND status='delivering' AND lease_owner=?",
-                            (attempts, self.clock(), mid, worker))
-                        if upd.rowcount != 1:
-                            self._conn.execute("COMMIT")
-                            self._audit_tx("delivery_fence_lost", {"message_id": mid, "worker": worker}) if False else None
-                            continue
+                    t = self.clock()
+                    status = "delivered" if err is None else ("dead" if attempts >= self.max_attempts else "queued")
+                    upd = self._conn.execute(
+                        "UPDATE messages SET status=?, attempts=?, last_error=?, lease_owner=NULL, lease_until=NULL, "
+                        "lease_id=NULL, updated_at=? WHERE message_id=? AND status='delivering' AND lease_owner=? "
+                        "AND lease_id=? AND lease_until>? AND (expires_at IS NULL OR expires_at>?)",
+                        (status, attempts, err, t, mid, worker, lease_id, t, t))
+                    if upd.rowcount != 1:
+                        # Never imply a stale callback delivered or failed the
+                        # replacement claim; preserve its state and metrics.
+                        self._audit_tx("delivery_fence_lost", {"message_id": mid, "worker": worker})
+                    elif err is None:
                         self._audit_tx("message_delivered", {"message_id": mid, "worker": worker})
                         delivered += 1
                     else:
-                        attempts = msg["attempts"] + 1
-                        status = "dead" if attempts >= self.max_attempts else "queued"
-                        self._conn.execute(
-                            "UPDATE messages SET status=?, attempts=?, last_error=?, lease_owner=NULL, lease_until=NULL, updated_at=? WHERE message_id=? AND status='delivering' AND lease_owner=?",
-                            (status, attempts, err, self.clock(), mid, worker))
                         self._audit_tx("delivery_failed", {"message_id": mid, "status": status})
                         failed += 1
                     self._conn.execute("COMMIT")
                 except Exception:
-                    self._conn.execute("ROLLBACK")
+                    if self._conn.in_transaction:
+                        self._conn.execute("ROLLBACK")
                     raise
         return {"delivered": delivered, "failed": failed}
 
     def recover_abandoned_deliveries(self, now: float | None = None) -> dict[str, Any]:
         """Requeue delivering rows whose worker lease expired (ABC-S016)."""
-        t = self.clock() if now is None else float(now)
+        t = _finite_timestamp(self.clock() if now is None else now)
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 rows = list(self._conn.execute(
-                    "SELECT message_id, attempts FROM messages WHERE status='delivering' AND lease_until IS NOT NULL AND lease_until<=?",
+                    "SELECT message_id, attempts, expires_at FROM messages WHERE status='delivering' AND lease_until IS NOT NULL AND lease_until<=?",
                     (t,)))
                 recovered = 0
                 for r in rows:
                     attempts = r["attempts"] + 1
-                    status = "dead" if attempts >= self.max_attempts else "queued"
+                    status = ("dead" if attempts >= self.max_attempts or
+                              (r["expires_at"] is not None and r["expires_at"] <= t) else "queued")
                     self._conn.execute(
-                        "UPDATE messages SET status=?, attempts=?, lease_owner=NULL, lease_until=NULL, updated_at=? WHERE message_id=? AND status='delivering'",
+                        "UPDATE messages SET status=?, attempts=?, lease_owner=NULL, lease_until=NULL, lease_id=NULL, "
+                        "updated_at=? WHERE message_id=? AND status='delivering'",
                         (status, attempts, t, r["message_id"]))
                     recovered += 1
                 if recovered:
@@ -593,17 +692,92 @@ class CommService:
             except Exception:
                 self._conn.execute("ROLLBACK"); raise
 
+    @_serialized
     def inbox(self, recipient: str, include_acked: bool = False) -> list[dict[str, Any]]:
         _check_text("recipient", recipient)
         statuses = ("queued", "delivering", "delivered") + (("acked",) if include_acked else ())
         q = "SELECT * FROM messages WHERE recipient=? AND status IN (%s) AND (expires_at IS NULL OR expires_at>?) ORDER BY sequence" % ",".join("?" * len(statuses))
         return [self._row(r) for r in self._conn.execute(q, (recipient, *statuses, self.clock()))]
 
+    def inbox_page(self, recipient: str, *, after_sequence: int = 0,
+                   through_sequence: int | None = None, limit: int = MAX_INBOX_PAGE_SIZE) -> dict[str, Any]:
+        """Bounded read-only sweep of pending inbox rows.
+
+        Freeze a highwater on the first request so endless later arrivals cannot
+        prevent restarting a sweep. An unreadable or oversized legacy row is
+        represented by a sequence-only marker; it remains unacknowledged and
+        can be retried on the next sweep. No queue state changes here.
+        """
+        _check_text("recipient", recipient)
+        if (type(after_sequence) is not int or not 0 <= after_sequence <= MAX_SEQUENCE
+                or type(limit) is not int or not 1 <= limit <= MAX_INBOX_PAGE_SIZE
+                or (through_sequence is None and after_sequence != 0)
+                or (through_sequence is not None and
+                    (type(through_sequence) is not int
+                     or not after_sequence <= through_sequence <= MAX_SEQUENCE))):
+            raise ServiceError("invalid inbox page bounds")
+
+        with self._lock:
+            if through_sequence is None:
+                through_sequence = self._conn.execute(
+                    "SELECT COALESCE(MAX(sequence),0) AS highwater FROM messages WHERE recipient=?",
+                    (recipient,)).fetchone()["highwater"]
+            rows = self._conn.execute(
+                "SELECT * FROM messages WHERE recipient=? AND sequence>? AND sequence<=? "
+                "AND status IN ('queued','delivering','delivered') AND (expires_at IS NULL OR expires_at>?) "
+                "ORDER BY sequence LIMIT ?",
+                (recipient, after_sequence, through_sequence, self.clock(), limit + 1))
+            page: list[dict[str, Any]] = []
+            # Reserve ample space for the fixed page metadata and JSON delimiters.
+            remaining = MAX_INBOX_PAGE_BYTES - 1024
+            has_more = False
+            next_sequence = after_sequence
+            for row in rows:
+                if len(page) == limit:
+                    has_more = True
+                    break
+                sequence = row["sequence"]
+                marker = {"sequence": sequence, "unreadable": True}
+                try:
+                    item = self._row(row)
+                    # A client needs the verified plaintext, not the internal
+                    # storage envelope in addition to it.
+                    item.pop("payload_enc", None)
+                    item.pop("lease_id", None)
+                    size = len(json.dumps(item, sort_keys=True, allow_nan=False).encode("utf-8")) + 2
+                    if size > MAX_INBOX_PAGE_BYTES - 1024:
+                        item = marker
+                        size = len(json.dumps(item, sort_keys=True).encode("utf-8")) + 2
+                except (ServiceError, TypeError, ValueError, UnicodeError, OverflowError, RecursionError):
+                    item = marker
+                    size = len(json.dumps(item, sort_keys=True).encode("utf-8")) + 2
+                if size > remaining:
+                    has_more = True
+                    break
+                page.append(item)
+                remaining -= size
+                next_sequence = sequence
+            return {"messages": page, "after_sequence": after_sequence,
+                    "through_sequence": through_sequence, "next_sequence": next_sequence,
+                    "has_more": has_more, "page_version": 1}
+
+    def get_scoped(self, message_id: str, reader: str, *, read_all: bool = False) -> tuple[bool, dict[str, Any] | None]:
+        """Check row identity before decoding; (allowed, None) means not found."""
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM messages WHERE message_id=?", (message_id,)).fetchone()
+            if row is None:
+                return True, None
+            if not read_all and reader not in (row["sender"], row["recipient"]):
+                return False, None
+            return True, self._row(row)
+
+    @_serialized
     def outbox(self, sender: str) -> list[dict[str, Any]]:
         _check_text("sender", sender)
         return [self._row(r) for r in self._conn.execute(
             "SELECT * FROM messages WHERE sender=? ORDER BY sequence DESC", (sender,))]
 
+    @_serialized
     def get(self, message_id: str) -> dict[str, Any] | None:
         r = self._conn.execute("SELECT * FROM messages WHERE message_id=?", (message_id,)).fetchone()
         return self._row(r) if r else None
@@ -639,7 +813,7 @@ class CommService:
                     self._conn.execute("COMMIT"); return {"ok": False, "error": "MESSAGE_SIGNATURE_INVALID"}
                 if r["status"] not in ("delivered", "queued", "delivering"):
                     self._conn.execute("COMMIT"); return {"ok": False, "error": "BAD_STATE"}
-                self._conn.execute("UPDATE messages SET status='acked', updated_at=? WHERE message_id=?",
+                self._conn.execute("UPDATE messages SET status='acked', lease_owner=NULL, lease_until=NULL, lease_id=NULL, updated_at=? WHERE message_id=?",
                                    (self.clock(), message_id))
                 self._audit_tx("message_acked", {"message_id": message_id, "recipient": recipient})
                 self._conn.execute("COMMIT")
@@ -647,16 +821,19 @@ class CommService:
             except Exception:
                 self._conn.execute("ROLLBACK"); raise
 
+    @_serialized
     def dead_letters(self) -> list[dict[str, Any]]:
         return [self._row(r) for r in self._conn.execute("SELECT * FROM messages WHERE status='dead' ORDER BY sequence")]
 
+    @_serialized
     def retry_dead(self, message_id: str) -> dict[str, Any]:
         cur = self._conn.execute(
-            "UPDATE messages SET status='queued', attempts=0, last_error=NULL, updated_at=? "
+            "UPDATE messages SET status='queued', attempts=0, last_error=NULL, lease_owner=NULL, lease_until=NULL, lease_id=NULL, updated_at=? "
             "WHERE message_id=? AND status='dead' AND (expires_at IS NULL OR expires_at>?)",
             (self.clock(), message_id, self.clock()))
         return {"ok": cur.rowcount == 1, "message_id": message_id}
 
+    @_serialized
     def sync(self, recipient: str, since_sequence: int = 0) -> dict[str, Any]:
         _check_text("recipient", recipient)
         if type(since_sequence) is not int or since_sequence < 0:
@@ -668,131 +845,323 @@ class CommService:
         return {"messages": rows, "next_sequence": last, "count": len(rows)}
 
     # --- retention / backup / execution idempotency -----------------------
+    @_serialized
     def prune_acked(self, older_than_s: float = 0.0) -> int:
         if not isinstance(older_than_s, (int, float)) or older_than_s < 0:
             raise ServiceError("invalid older_than_s")
-        cur = self._conn.execute(
-            "DELETE FROM messages WHERE status='acked' AND updated_at<=?",
-            (self.clock() - older_than_s,))
-        if cur.rowcount:
-            self.audit("acked_pruned", {"count": cur.rowcount})
-        return cur.rowcount
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            cur = self._conn.execute(
+                "DELETE FROM messages WHERE status='acked' AND updated_at<=?",
+                (self.clock() - older_than_s,))
+            if cur.rowcount:
+                self._audit_tx("acked_pruned", {"count": cur.rowcount})
+            self._conn.execute("COMMIT")
+            return cur.rowcount
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
 
     def purge_expired(self) -> int:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
-            cur = self._conn.execute("DELETE FROM messages WHERE expires_at IS NOT NULL AND expires_at<=?", (self.clock(),))
-            if cur.rowcount:
-                self._audit_tx("expired_purged", {"count": cur.rowcount})
-            self._conn.execute("COMMIT")
-            return cur.rowcount
+            try:
+                cur = self._conn.execute("DELETE FROM messages WHERE expires_at IS NOT NULL AND expires_at<=?", (self.clock(),))
+                if cur.rowcount:
+                    self._audit_tx("expired_purged", {"count": cur.rowcount})
+                self._conn.execute("COMMIT")
+                return cur.rowcount
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
 
+    @_serialized
     def backup(self, destination: str) -> dict[str, Any]:
         if not isinstance(destination, str) or not destination:
             raise ServiceError("destination required")
-        dst = sqlite3.connect(destination)
+        target = os.path.abspath(destination)
+        def occupied():
+            return any(os.path.lexists(target + suffix) for suffix in ("", "-wal", "-shm", "-journal"))
+        if occupied():
+            raise ServiceError("BACKUP_DESTINATION_EXISTS")
+        if self._conn.in_transaction:
+            raise ServiceError("BACKUP_SOURCE_TRANSACTION_ACTIVE")
+        stage = None
         try:
-            self._conn.backup(dst)
+            # A private sibling keeps publication on the same filesystem. A
+            # hard link atomically refuses an occupied destination, even if
+            # another writer created it after the preflight check.
+            fd, stage = tempfile.mkstemp(prefix=".comm-backup-", dir=os.path.dirname(target))
+            os.close(fd)
+            dst = sqlite3.connect(stage)
+            try:
+                self._conn.backup(dst)
+                if dst.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                    raise ServiceError("BACKUP_INTEGRITY_FAILED")
+                if dst.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                    raise ServiceError("BACKUP_FOREIGN_KEY_FAILED")
+            finally:
+                dst.close()
+            with open(stage, "rb+") as f:
+                os.fsync(f.fileno())
+            size = os.path.getsize(stage)
+            if occupied():
+                raise ServiceError("BACKUP_DESTINATION_EXISTS")
+            os.link(stage, target)
+            return {"ok": True, "destination": destination, "bytes": size}
+        except (OSError, sqlite3.Error):
+            raise ServiceError("BACKUP_FAILED_OR_DESTINATION_OCCUPIED") from None
         finally:
-            dst.close()
-        return {"ok": True, "destination": destination, "bytes": os.path.getsize(destination)}
+            if stage is not None:
+                for suffix in ("", "-wal", "-shm", "-journal"):
+                    try:
+                        os.unlink(stage + suffix)
+                    except FileNotFoundError:
+                        pass
+
+    def _execution_deadline(self, lease_seconds):
+        now = _finite_timestamp(self.clock())
+        duration = self.lease_seconds if lease_seconds is None else _finite_timestamp(lease_seconds)
+        deadline = now + duration
+        if duration <= 0 or not math.isfinite(deadline) or deadline <= now:
+            raise ServiceError("invalid execution lease interval")
+        return now, deadline
+
+    def _matches_execution_claim(self, execution_key, row, supplied, *, legacy=False):
+        actual = row["claim_id"]
+        if actual is None:
+            # Retained pre-v6 claims can only be explicitly reconciled from
+            # uncertain; never start or complete them through a worker call.
+            return legacy and supplied is None
+        expected = supplied
+        if expected is None and row["generation"] == 1:
+            expected = self._execution_claims.get(execution_key)
+        return (isinstance(expected, str) and expected.isascii()
+                and isinstance(actual, str) and actual.isascii()
+                and hmac.compare_digest(expected, actual))
 
     def claim_execution(self, execution_key: str, message_id: str,
                         lease_seconds: float | None = None) -> dict[str, Any]:
-        """Atomic exactly-once execution claim with lease; uncertain claims block re-run."""
+        """Claim a local execution generation, not an exactly-once external effect."""
         _check_text("execution_key", execution_key); _check_text("message_id", message_id)
-        now = self.clock()
-        lease = self.lease_seconds if lease_seconds is None else float(lease_seconds)
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
+                now, deadline = self._execution_deadline(lease_seconds)
                 existing = self._conn.execute("SELECT * FROM executions WHERE execution_key=?", (execution_key,)).fetchone()
                 if existing is not None:
-                    self._conn.execute("COMMIT")
-                    return {"claimed": False, "status": existing["status"],
-                            "message_id": existing["message_id"]}
-                self._conn.execute(
-                    "INSERT INTO executions(execution_key,message_id,status,created_at,updated_at,lease_until) VALUES(?,?,?,?,?,?)",
-                    (execution_key, message_id, "claimed", now, now, now + lease))
-                self._audit_tx("execution_claimed", {"execution_key": execution_key, "message_id": message_id})
+                    if existing["message_id"] != message_id:
+                        self._conn.execute("COMMIT")
+                        return {"claimed": False, "status": "conflict"}
+                    if existing["status"] != "retry_ready":
+                        self._conn.execute("COMMIT")
+                        return {"claimed": False, "status": existing["status"], "message_id": message_id}
+                    generation = existing["generation"] + 1
+                    if not 2 <= generation <= MAX_SEQUENCE:
+                        raise ServiceError("execution generation exhausted")
+                    claim_id = secrets.token_hex(16)
+                    self._conn.execute(
+                        "UPDATE executions SET status='claimed', updated_at=?, lease_until=?, claim_id=?, generation=? "
+                        "WHERE execution_key=? AND status='retry_ready'",
+                        (now, deadline, claim_id, generation, execution_key))
+                else:
+                    generation = 1
+                    claim_id = secrets.token_hex(16)
+                    self._conn.execute(
+                        "INSERT INTO executions(execution_key,message_id,status,created_at,updated_at,lease_until,claim_id,generation) "
+                        "VALUES(?,?,?,?,?,?,?,?)",
+                        (execution_key, message_id, "claimed", now, now, deadline, claim_id, generation))
+                self._audit_tx("execution_claimed", {"execution_key": execution_key, "message_id": message_id,
+                                                      "generation": generation})
                 self._conn.execute("COMMIT")
-                return {"claimed": True, "status": "claimed", "message_id": message_id}
+                if generation == 1:
+                    if len(self._execution_claims) >= 4096:
+                        self._execution_claims.pop(next(iter(self._execution_claims)))
+                    self._execution_claims[execution_key] = claim_id
+                else:
+                    self._execution_claims.pop(execution_key, None)
+                return {"claimed": True, "status": "claimed", "message_id": message_id,
+                        "claim_id": claim_id, "generation": generation}
             except Exception:
-                self._conn.execute("ROLLBACK"); raise
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
 
-    def start_execution(self, execution_key: str, lease_seconds: float | None = None) -> bool:
-        now = self.clock()
-        lease = self.lease_seconds if lease_seconds is None else float(lease_seconds)
-        cur = self._conn.execute(
-            "UPDATE executions SET status='running', updated_at=?, lease_until=? WHERE execution_key=? AND status='claimed'",
-            (now, now + lease, execution_key))
-        if cur.rowcount == 1:
-            self.audit("execution_started", {"execution_key": execution_key})
-        return cur.rowcount == 1
+    def start_execution(self, execution_key: str, lease_seconds: float | None = None,
+                        *, claim_id: str | None = None) -> bool:
+        _check_text("execution_key", execution_key)
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                now, deadline = self._execution_deadline(lease_seconds)
+                row = self._conn.execute("SELECT * FROM executions WHERE execution_key=?", (execution_key,)).fetchone()
+                if (row is None or row["status"] != "claimed" or row["lease_until"] is None
+                        or row["lease_until"] <= now
+                        or not self._matches_execution_claim(execution_key, row, claim_id)):
+                    self._conn.execute("COMMIT")
+                    return False
+                self._conn.execute("UPDATE executions SET status='running', updated_at=?, lease_until=? WHERE execution_key=?",
+                                   (now, deadline, execution_key))
+                self._audit_tx("execution_started", {"execution_key": execution_key, "generation": row["generation"]})
+                self._conn.execute("COMMIT")
+                return True
+            except Exception:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
 
     def reconcile_executions(self, now: float | None = None) -> list[dict[str, Any]]:
-        """Mark expired claimed/running execution leases as uncertain (S017)."""
-        t = self.clock() if now is None else float(now)
+        """Mark expired active generations uncertain; block blind replay."""
+        t = _finite_timestamp(self.clock() if now is None else now)
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 rows = list(self._conn.execute(
-                    "SELECT execution_key, message_id, status FROM executions WHERE status IN ('claimed','running') AND lease_until IS NOT NULL AND lease_until<=?",
-                    (t,)))
+                    "SELECT execution_key,message_id,status,generation,claim_id FROM executions "
+                    "WHERE status IN ('claimed','running') AND lease_until IS NOT NULL AND lease_until<=?", (t,)))
                 for r in rows:
-                    self._conn.execute(
-                        "UPDATE executions SET status='uncertain', updated_at=? WHERE execution_key=?",
-                        (t, r["execution_key"]))
-                    self._audit_tx("execution_uncertain", {"execution_key": r["execution_key"]})
+                    self._conn.execute("UPDATE executions SET status='uncertain', updated_at=? WHERE execution_key=?",
+                                       (t, r["execution_key"]))
+                    self._audit_tx("execution_uncertain", {"execution_key": r["execution_key"],
+                                                           "generation": r["generation"]})
                 self._conn.execute("COMMIT")
                 return [{"execution_key": r["execution_key"], "message_id": r["message_id"],
-                         "previous_status": r["status"], "status": "uncertain"} for r in rows]
+                         "previous_status": r["status"], "status": "uncertain",
+                         "generation": r["generation"], "claim_id": r["claim_id"]} for r in rows]
             except Exception:
-                self._conn.execute("ROLLBACK"); raise
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
 
-    def resolve_uncertain_execution(self, execution_key: str, outcome: str) -> bool:
+    def resolve_uncertain_execution(self, execution_key: str, outcome: str,
+                                    *, expected_claim_id: str | None = None) -> bool:
+        _check_text("execution_key", execution_key)
         if outcome not in ("completed", "failed", "retry"):
             raise ServiceError("invalid outcome")
-        now = self.clock()
-        if outcome == "retry":
-            cur = self._conn.execute("DELETE FROM executions WHERE execution_key=? AND status='uncertain'", (execution_key,))
-        else:
-            cur = self._conn.execute(
-                "UPDATE executions SET status=?, updated_at=?, lease_until=NULL WHERE execution_key=? AND status='uncertain'",
-                (outcome, now, execution_key))
-        if cur.rowcount == 1:
-            self.audit("execution_resolved", {"execution_key": execution_key, "outcome": outcome})
-        return cur.rowcount == 1
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute("SELECT * FROM executions WHERE execution_key=?", (execution_key,)).fetchone()
+                if (row is None or row["status"] != "uncertain"
+                        or not self._matches_execution_claim(execution_key, row, expected_claim_id, legacy=True)):
+                    self._conn.execute("COMMIT")
+                    return False
+                now = self.clock()
+                if outcome == "retry":
+                    # Keep the original key/message/generation. A fresh claim
+                    # must increment it and get a different token.
+                    self._conn.execute("UPDATE executions SET status='retry_ready', updated_at=?, lease_until=NULL,"
+                                       "claim_id=NULL WHERE execution_key=?", (now, execution_key))
+                else:
+                    self._conn.execute("UPDATE executions SET status=?, updated_at=?, lease_until=NULL WHERE execution_key=?",
+                                       (outcome, now, execution_key))
+                self._audit_tx("execution_resolved", {"execution_key": execution_key, "outcome": outcome,
+                                                       "generation": row["generation"]})
+                self._conn.execute("COMMIT")
+                if outcome == "retry":
+                    self._execution_claims.pop(execution_key,None)
+                return True
+            except Exception:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
 
-    def finish_execution(self, execution_key: str, status: str = "completed") -> bool:
+    def finish_execution(self, execution_key: str, status: str = "completed",
+                         *, claim_id: str | None = None) -> bool:
+        _check_text("execution_key", execution_key)
         if status not in ("completed", "failed"):
             raise ServiceError("invalid execution status")
-        cur = self._conn.execute(
-            "UPDATE executions SET status=?, updated_at=?, lease_until=NULL WHERE execution_key=? AND status IN ('claimed','running')",
-            (status, self.clock(), execution_key))
-        return cur.rowcount == 1
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                now = _finite_timestamp(self.clock())
+                row = self._conn.execute("SELECT * FROM executions WHERE execution_key=?", (execution_key,)).fetchone()
+                if (row is None or row["status"] not in ("claimed", "running")
+                        or row["lease_until"] is None or row["lease_until"] <= now
+                        or not self._matches_execution_claim(execution_key, row, claim_id)):
+                    self._conn.execute("COMMIT")
+                    return False
+                self._conn.execute("UPDATE executions SET status=?, updated_at=?, lease_until=NULL WHERE execution_key=?",
+                                   (status, now, execution_key))
+                self._audit_tx("execution_finished", {"execution_key": execution_key, "status": status,
+                                                       "generation": row["generation"]})
+                self._conn.execute("COMMIT")
+                return True
+            except Exception:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
 
+    @_serialized
     def get_execution(self, execution_key: str) -> dict[str, Any] | None:
-        r = self._conn.execute("SELECT * FROM executions WHERE execution_key=?", (execution_key,)).fetchone()
-        return dict(r) if r else None
+        with self._lock:
+            r = self._conn.execute("SELECT * FROM executions WHERE execution_key=?", (execution_key,)).fetchone()
+            return dict(r) if r else None
 
-    def record_acceptance(self, execution_key: str, status: str, evidence: str, reviewer: str) -> dict[str, Any]:
+    def record_acceptance(self, execution_key: str, status: str, evidence: str, reviewer: str,
+                          *, expected_claim_id: str | None = None) -> dict[str, Any]:
+        """Record local evidence, not authenticated independent acceptance."""
         if status not in ("pending", "passed", "failed"):
             raise ServiceError("invalid acceptance status")
+        _check_text("execution_key", execution_key)
         _check_text("evidence", evidence, 500); _check_text("reviewer", reviewer)
-        if self.get_execution(execution_key) is None:
-            return {"ok": False, "error": "EXECUTION_NOT_FOUND"}
-        self._conn.execute(
-            "INSERT OR REPLACE INTO execution_acceptance(execution_key,status,evidence,reviewer,updated_at) VALUES(?,?,?,?,?)",
-            (execution_key, status, evidence, reviewer, self.clock()))
-        self.audit("acceptance_recorded", {"execution_key": execution_key, "status": status,
-                                           "reviewer": reviewer, "evidence": evidence})
-        return {"ok": True, "execution_key": execution_key, "status": status}
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute("SELECT * FROM executions WHERE execution_key=?", (execution_key,)).fetchone()
+                if row is None:
+                    self._conn.execute("COMMIT")
+                    return {"ok": False, "error": "EXECUTION_NOT_FOUND"}
+                if ((status == "passed" and row["status"] != "completed")
+                        or (status == "failed" and row["status"] not in ("completed","failed"))):
+                    self._conn.execute("COMMIT")
+                    return {"ok": False, "error": "EXECUTION_NOT_COMPLETED"}
+                if status in ("passed","failed") and row["claim_id"] is None:
+                    self._conn.execute("COMMIT")
+                    return {"ok": False, "error": "EXECUTION_CLAIM_UNBOUND"}
+                if (row["status"] in ("uncertain","retry_ready")
+                        or not self._matches_execution_claim(execution_key,row,expected_claim_id,legacy=True)):
+                    self._conn.execute("COMMIT")
+                    return {"ok": False, "error": "EXECUTION_CLAIM_MISMATCH"}
+                self._conn.execute(
+                    "INSERT INTO execution_acceptance(execution_key,status,evidence,reviewer,updated_at,execution_generation,execution_claim_id) "
+                    "VALUES(?,?,?,?,?,?,?) ON CONFLICT(execution_key) DO UPDATE SET status=excluded.status,evidence=excluded.evidence,"
+                    "reviewer=excluded.reviewer,updated_at=excluded.updated_at,execution_generation=excluded.execution_generation,"
+                    "execution_claim_id=excluded.execution_claim_id",
+                    (execution_key, status, evidence, reviewer, self.clock(), row["generation"], row["claim_id"]))
+                self._audit_tx("acceptance_recorded", {"execution_key": execution_key, "status": status,
+                                                       "reviewer": reviewer, "evidence": evidence,
+                                                       "generation": row["generation"]})
+                self._conn.execute("COMMIT")
+                return {"ok": True, "execution_key": execution_key, "status": status,
+                        "generation": row["generation"]}
+            except Exception:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
 
+    @_serialized
     def get_acceptance(self, execution_key: str) -> dict[str, Any] | None:
-        r = self._conn.execute("SELECT * FROM execution_acceptance WHERE execution_key=?", (execution_key,)).fetchone()
-        return dict(r) if r else None
+        with self._lock:
+            # One SQL read binds classification to the same execution snapshot.
+            row = self._conn.execute(
+                "SELECT a.*,e.status AS _execution_status,e.generation AS _current_generation,"
+                "e.claim_id AS _current_claim_id FROM execution_acceptance a "
+                "LEFT JOIN executions e ON a.execution_key=e.execution_key WHERE a.execution_key=?",
+                (execution_key,)).fetchone()
+            if row is None:
+                return None
+            out = dict(row)
+            execution_status = out.pop("_execution_status")
+            current_generation = out.pop("_current_generation")
+            current_claim = out.pop("_current_claim_id")
+            out["current_generation_matches"] = bool(
+                execution_status and execution_status not in ("uncertain","retry_ready")
+                and current_claim is not None and current_generation == out["execution_generation"]
+                and current_claim == out["execution_claim_id"])
+            return out
 
+    @_serialized
     def health(self) -> dict[str, Any]:
         counts = {r["status"]: r["count"] for r in self._conn.execute(
             "SELECT status, COUNT(*) AS count FROM messages GROUP BY status")}
