@@ -12,6 +12,7 @@ NOT implemented here (honest):
 from __future__ import annotations
 
 import hashlib
+from functools import wraps
 import hmac
 import json
 import math
@@ -20,6 +21,7 @@ import secrets
 import sqlite3
 import ssl
 import threading
+import tempfile
 import time
 from collections import deque
 from typing import Any, Callable
@@ -69,6 +71,20 @@ def _check_text(name: str, value: Any, limit: int = MAX_FIELD) -> str:
     if not isinstance(value, str) or not value.strip() or len(value) > limit:
         raise ServiceError("invalid " + name)
     return value
+
+
+def _serialized(method):
+    """Protect direct callers sharing this service's SQLite connection.
+
+    SQLite serializes statements, not ownership of a transaction on a shared
+    connection. The reentrant lock is also held by the HTTP dispatch boundary.
+    Never use this decorator around calls to an external delivery adapter.
+    """
+    @wraps(method)
+    def guarded(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return guarded
 
 
 class RateLimiter:
@@ -190,10 +206,12 @@ class CommService:
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_rate ON rate_events(agent_id, ts)")
         self._conn.execute("UPDATE schema_version SET version=4")
 
+    @_serialized
     def close(self) -> None:
         self._conn.close()
 
     # --- identity / scopes (ABC-S001/S002) --------------------------------
+    @_serialized
     def register_agent(self, agent_id: str, token: str, scopes: tuple[str, ...] | list[str],
                        expires_at: float | None = None) -> dict[str, Any]:
         _check_text("agent_id", agent_id)
@@ -222,14 +240,20 @@ class CommService:
             self._conn.execute("ROLLBACK")
             raise
 
+    @_serialized
     def revoke_agent(self, agent_id: str) -> bool:
         self._conn.execute("BEGIN IMMEDIATE")
-        cur = self._conn.execute("UPDATE agents SET active=0 WHERE agent_id=?", (agent_id,))
-        if cur.rowcount:
-            self._audit_tx("agent_revoked", {"agent_id": agent_id})
-        self._conn.execute("COMMIT")
-        return cur.rowcount == 1
+        try:
+            cur = self._conn.execute("UPDATE agents SET active=0 WHERE agent_id=?", (agent_id,))
+            if cur.rowcount:
+                self._audit_tx("agent_revoked", {"agent_id": agent_id})
+            self._conn.execute("COMMIT")
+            return cur.rowcount == 1
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
 
+    @_serialized
     def authenticate(self, token: str | None) -> dict[str, Any] | None:
         if not isinstance(token, str) or not token:
             return None
@@ -241,35 +265,60 @@ class CommService:
             return None
         return {"agent_id": row["agent_id"], "scopes": json.loads(row["scopes"])}
 
+    @_serialized
     def provision_token(self, agent_id: str) -> dict[str, Any]:
         """Rotate an agent token and return the new secret once (not stored in plaintext)."""
         _check_text("agent_id", agent_id)
         token = secrets.token_urlsafe(32)
-        cur = self._conn.execute("UPDATE agents SET token_hash=? WHERE agent_id=? AND active=1",
-                                 (_digest(token), agent_id))
-        if cur.rowcount != 1:
-            return {"ok": False, "error": "AGENT_NOT_FOUND_OR_REVOKED"}
-        return {"ok": True, "agent_id": agent_id, "token": token}
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            cur = self._conn.execute("UPDATE agents SET token_hash=? WHERE agent_id=? AND active=1",
+                                     (_digest(token), agent_id))
+            if cur.rowcount != 1:
+                self._conn.execute("COMMIT")
+                return {"ok": False, "error": "AGENT_NOT_FOUND_OR_REVOKED"}
+            self._audit_tx("agent_token_rotated", {"agent_id": agent_id})
+            self._conn.execute("COMMIT")
+            return {"ok": True, "agent_id": agent_id, "token": token}
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
 
     # --- signing with key rotation (ABC-S004 partial) ---------------------
+    @_serialized
     def rotate_key(self, key_id: str, new_secret: str) -> None:
         _check_text("key_id", key_id)
         if not isinstance(new_secret, str) or not new_secret:
             raise ServiceError("invalid secret")
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._conn.execute("DELETE FROM revoked_keys WHERE key_id=?", (key_id,))
+            self._audit_tx("signing_key_rotated", {"key_id": key_id})
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
         self.keys[key_id] = new_secret
         self.active_key_id = key_id
-        self._conn.execute("DELETE FROM revoked_keys WHERE key_id=?", (key_id,))
+        self.secret = new_secret
 
+    @_serialized
     def revoke_key(self, key_id: str) -> dict[str, Any]:
         if not isinstance(key_id, str) or not key_id:
             raise ServiceError("invalid key_id")
-        self._conn.execute("INSERT OR REPLACE INTO revoked_keys(key_id, revoked_at) VALUES(?,?)",
-                           (key_id, self.clock()))
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._conn.execute("INSERT OR REPLACE INTO revoked_keys(key_id, revoked_at) VALUES(?,?)",
+                               (key_id, self.clock()))
+            self._audit_tx("key_revoked", {"key_id": key_id})
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
         self.keys.pop(key_id, None)
         if self.active_key_id == key_id:
             self.active_key_id = next(iter(self.keys), None)
             self.secret = self.keys.get(self.active_key_id) if self.active_key_id else None
-        self.audit("key_revoked", {"key_id": key_id})
         return {"ok": True, "key_id": key_id, "active_key_id": self.active_key_id}
 
     def _sign(self, body: dict[str, Any], key_id: str | None = None) -> str | None:
@@ -305,6 +354,7 @@ class CommService:
         except (KeyError, TypeError, ValueError, UnicodeError, RecursionError):
             return False
 
+    @_serialized
     def verify(self, row: dict[str, Any]) -> bool:
         if not isinstance(row, dict) or not self._payload_matches(row):
             return False
@@ -355,6 +405,7 @@ class CommService:
             "INSERT INTO audit_log(event_type,details,prev_hash,event_hash,created_at) VALUES(?,?,?,?,?)",
             (event_type, det, prev, ev_hash, self.clock()))
 
+    @_serialized
     def audit(self, event_type: str, details: dict[str, Any]) -> None:
         self._conn.execute("BEGIN IMMEDIATE")
         try:
@@ -364,6 +415,7 @@ class CommService:
             self._conn.execute("ROLLBACK")
             raise
 
+    @_serialized
     def anchor_audit(self, label: str = "checkpoint") -> dict[str, Any]:
         _check_text("label", label)
         last = self._conn.execute("SELECT seq, event_hash FROM audit_log ORDER BY seq DESC LIMIT 1").fetchone()
@@ -373,6 +425,7 @@ class CommService:
                            (label, last["seq"], last["event_hash"], self.clock()))
         return {"ok": True, "label": label, "seq": last["seq"], "event_hash": last["event_hash"]}
 
+    @_serialized
     def verify_audit(self) -> dict[str, Any]:
         prev = "GENESIS"
         count = 0
@@ -395,6 +448,7 @@ class CommService:
         return {"ok": True, "events": count, "anchors": len(anchors)}
 
     # --- send / inbox / delivery / ack ------------------------------------
+    @_serialized
     def send(self, sender: str, recipient: str, act: str, payload: Any, *,
              message_id: str | None = None, correlation_id: str | None = None,
              reply_to: str | None = None, dedupe_key: str | None = None,
@@ -497,9 +551,10 @@ class CommService:
         worker = worker_id or f"w-{os.getpid()}"
         delivered = failed = 0
         now = self.clock()
-        candidates = [r["message_id"] for r in self._conn.execute(
-            "SELECT message_id FROM messages WHERE status='queued' AND (expires_at IS NULL OR expires_at>?) ORDER BY sequence",
-            (now,))]
+        with self._lock:
+            candidates = [r["message_id"] for r in self._conn.execute(
+                "SELECT message_id FROM messages WHERE status='queued' AND (expires_at IS NULL OR expires_at>?) ORDER BY sequence",
+                (now,))]
         for mid in candidates:
             with self._lock:
                 self._conn.execute("BEGIN IMMEDIATE")
@@ -593,17 +648,20 @@ class CommService:
             except Exception:
                 self._conn.execute("ROLLBACK"); raise
 
+    @_serialized
     def inbox(self, recipient: str, include_acked: bool = False) -> list[dict[str, Any]]:
         _check_text("recipient", recipient)
         statuses = ("queued", "delivering", "delivered") + (("acked",) if include_acked else ())
         q = "SELECT * FROM messages WHERE recipient=? AND status IN (%s) AND (expires_at IS NULL OR expires_at>?) ORDER BY sequence" % ",".join("?" * len(statuses))
         return [self._row(r) for r in self._conn.execute(q, (recipient, *statuses, self.clock()))]
 
+    @_serialized
     def outbox(self, sender: str) -> list[dict[str, Any]]:
         _check_text("sender", sender)
         return [self._row(r) for r in self._conn.execute(
             "SELECT * FROM messages WHERE sender=? ORDER BY sequence DESC", (sender,))]
 
+    @_serialized
     def get(self, message_id: str) -> dict[str, Any] | None:
         r = self._conn.execute("SELECT * FROM messages WHERE message_id=?", (message_id,)).fetchone()
         return self._row(r) if r else None
@@ -647,9 +705,11 @@ class CommService:
             except Exception:
                 self._conn.execute("ROLLBACK"); raise
 
+    @_serialized
     def dead_letters(self) -> list[dict[str, Any]]:
         return [self._row(r) for r in self._conn.execute("SELECT * FROM messages WHERE status='dead' ORDER BY sequence")]
 
+    @_serialized
     def retry_dead(self, message_id: str) -> dict[str, Any]:
         cur = self._conn.execute(
             "UPDATE messages SET status='queued', attempts=0, last_error=NULL, updated_at=? "
@@ -657,6 +717,7 @@ class CommService:
             (self.clock(), message_id, self.clock()))
         return {"ok": cur.rowcount == 1, "message_id": message_id}
 
+    @_serialized
     def sync(self, recipient: str, since_sequence: int = 0) -> dict[str, Any]:
         _check_text("recipient", recipient)
         if type(since_sequence) is not int or since_sequence < 0:
@@ -668,34 +729,79 @@ class CommService:
         return {"messages": rows, "next_sequence": last, "count": len(rows)}
 
     # --- retention / backup / execution idempotency -----------------------
+    @_serialized
     def prune_acked(self, older_than_s: float = 0.0) -> int:
         if not isinstance(older_than_s, (int, float)) or older_than_s < 0:
             raise ServiceError("invalid older_than_s")
-        cur = self._conn.execute(
-            "DELETE FROM messages WHERE status='acked' AND updated_at<=?",
-            (self.clock() - older_than_s,))
-        if cur.rowcount:
-            self.audit("acked_pruned", {"count": cur.rowcount})
-        return cur.rowcount
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            cur = self._conn.execute(
+                "DELETE FROM messages WHERE status='acked' AND updated_at<=?",
+                (self.clock() - older_than_s,))
+            if cur.rowcount:
+                self._audit_tx("acked_pruned", {"count": cur.rowcount})
+            self._conn.execute("COMMIT")
+            return cur.rowcount
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
 
     def purge_expired(self) -> int:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
-            cur = self._conn.execute("DELETE FROM messages WHERE expires_at IS NOT NULL AND expires_at<=?", (self.clock(),))
-            if cur.rowcount:
-                self._audit_tx("expired_purged", {"count": cur.rowcount})
-            self._conn.execute("COMMIT")
-            return cur.rowcount
+            try:
+                cur = self._conn.execute("DELETE FROM messages WHERE expires_at IS NOT NULL AND expires_at<=?", (self.clock(),))
+                if cur.rowcount:
+                    self._audit_tx("expired_purged", {"count": cur.rowcount})
+                self._conn.execute("COMMIT")
+                return cur.rowcount
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
 
+    @_serialized
     def backup(self, destination: str) -> dict[str, Any]:
         if not isinstance(destination, str) or not destination:
             raise ServiceError("destination required")
-        dst = sqlite3.connect(destination)
+        target = os.path.abspath(destination)
+        def occupied():
+            return any(os.path.lexists(target + suffix) for suffix in ("", "-wal", "-shm", "-journal"))
+        if occupied():
+            raise ServiceError("BACKUP_DESTINATION_EXISTS")
+        if self._conn.in_transaction:
+            raise ServiceError("BACKUP_SOURCE_TRANSACTION_ACTIVE")
+        stage = None
         try:
-            self._conn.backup(dst)
+            # A private sibling keeps publication on the same filesystem. A
+            # hard link atomically refuses an occupied destination, even if
+            # another writer created it after the preflight check.
+            fd, stage = tempfile.mkstemp(prefix=".comm-backup-", dir=os.path.dirname(target))
+            os.close(fd)
+            dst = sqlite3.connect(stage)
+            try:
+                self._conn.backup(dst)
+                if dst.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                    raise ServiceError("BACKUP_INTEGRITY_FAILED")
+                if dst.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                    raise ServiceError("BACKUP_FOREIGN_KEY_FAILED")
+            finally:
+                dst.close()
+            with open(stage, "rb+") as f:
+                os.fsync(f.fileno())
+            size = os.path.getsize(stage)
+            if occupied():
+                raise ServiceError("BACKUP_DESTINATION_EXISTS")
+            os.link(stage, target)
+            return {"ok": True, "destination": destination, "bytes": size}
+        except (OSError, sqlite3.Error):
+            raise ServiceError("BACKUP_FAILED_OR_DESTINATION_OCCUPIED") from None
         finally:
-            dst.close()
-        return {"ok": True, "destination": destination, "bytes": os.path.getsize(destination)}
+            if stage is not None:
+                for suffix in ("", "-wal", "-shm", "-journal"):
+                    try:
+                        os.unlink(stage + suffix)
+                    except FileNotFoundError:
+                        pass
 
     def claim_execution(self, execution_key: str, message_id: str,
                         lease_seconds: float | None = None) -> dict[str, Any]:
@@ -720,6 +826,7 @@ class CommService:
             except Exception:
                 self._conn.execute("ROLLBACK"); raise
 
+    @_serialized
     def start_execution(self, execution_key: str, lease_seconds: float | None = None) -> bool:
         now = self.clock()
         lease = self.lease_seconds if lease_seconds is None else float(lease_seconds)
@@ -750,6 +857,7 @@ class CommService:
             except Exception:
                 self._conn.execute("ROLLBACK"); raise
 
+    @_serialized
     def resolve_uncertain_execution(self, execution_key: str, outcome: str) -> bool:
         if outcome not in ("completed", "failed", "retry"):
             raise ServiceError("invalid outcome")
@@ -764,6 +872,7 @@ class CommService:
             self.audit("execution_resolved", {"execution_key": execution_key, "outcome": outcome})
         return cur.rowcount == 1
 
+    @_serialized
     def finish_execution(self, execution_key: str, status: str = "completed") -> bool:
         if status not in ("completed", "failed"):
             raise ServiceError("invalid execution status")
@@ -772,10 +881,12 @@ class CommService:
             (status, self.clock(), execution_key))
         return cur.rowcount == 1
 
+    @_serialized
     def get_execution(self, execution_key: str) -> dict[str, Any] | None:
         r = self._conn.execute("SELECT * FROM executions WHERE execution_key=?", (execution_key,)).fetchone()
         return dict(r) if r else None
 
+    @_serialized
     def record_acceptance(self, execution_key: str, status: str, evidence: str, reviewer: str) -> dict[str, Any]:
         if status not in ("pending", "passed", "failed"):
             raise ServiceError("invalid acceptance status")
@@ -789,10 +900,12 @@ class CommService:
                                            "reviewer": reviewer, "evidence": evidence})
         return {"ok": True, "execution_key": execution_key, "status": status}
 
+    @_serialized
     def get_acceptance(self, execution_key: str) -> dict[str, Any] | None:
         r = self._conn.execute("SELECT * FROM execution_acceptance WHERE execution_key=?", (execution_key,)).fetchone()
         return dict(r) if r else None
 
+    @_serialized
     def health(self) -> dict[str, Any]:
         counts = {r["status"]: r["count"] for r in self._conn.execute(
             "SELECT status, COUNT(*) AS count FROM messages GROUP BY status")}
