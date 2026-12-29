@@ -6,6 +6,16 @@ class GateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             m = write_fixture(d)
             self.assertTrue(evaluate(d, m)["ok"])
+    def test_gate_outputs_are_not_self_referential_evidence(self):
+        with tempfile.TemporaryDirectory() as d:
+            m = write_fixture(d)
+            with open(os.path.join(d, "gate.log"), "w") as log:
+                log.write("initial output")
+            result = evaluate(d, m)
+            self.assertTrue(result["ok"])
+            self.assertNotIn("gate.log", result["evidence_digests_sha256"])
+            self.assertIn("unittest-results.json", result["evidence_digests_sha256"])
+
     def test_missing_evidence_fails(self):
         with tempfile.TemporaryDirectory() as d:
             res = evaluate(d, {"unittest": {"min_tests": 1, "max_failures": 0, "max_errors": 0},
