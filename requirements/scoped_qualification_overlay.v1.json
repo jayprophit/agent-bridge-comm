@@ -1,6 +1,6 @@
 {
   "schema": "agent-bridge-comm.scoped-qualification-overlay/v1",
-  "as_of": "2026-12-29T19:52:00Z",
+  "as_of": "2026-12-29T20:33:00Z",
   "base_crosswalk_sha256": "b889c243da05e87b20d43e49f95b8f37ce92ad0cceb17a1d7d1c6d564cf6b0c1",
   "broad_flags_unchanged": true,
   "records": [
@@ -158,11 +158,12 @@
       "head": "46bf0982239f514e19b800003f8eb5024bc74807",
       "tree": "0af7d7cf9be3d85f5551fb2ed605949dab70acb9",
       "base": "5e3cdc29fe1320efc56668e8f638953c8271c4b2",
-      "tested_commit": null,
-      "stage": "stacked_candidate_transport_tested",
+      "tested_commit": "285a7a72ab66c1c1128371ff10bcb3704a0c5500",
+      "stage": "stacked_candidate_hosted_tested",
       "hosted_runs": [
         52597715448,
-        52597715326
+        52597715326,
+        52597715392
       ],
       "artifact": null,
       "scope_ids": [
@@ -175,7 +176,7 @@
         "local_engineering_pass": 189,
         "local_tls_config_pass": 17
       },
-      "limitations": "Bounded sweep cursor, held-prefix progress, restart; full slow run pending at snapshot. No throughput benchmark or production claim.",
+      "limitations": "Bounded sweep cursor, held-prefix progress, restart; exact hosted workflows green, no throughput benchmark or production claim.",
       "independently_verified": false,
       "functionally_accepted": false
     },
@@ -185,9 +186,13 @@
       "head": "5dbf7427f14c87429bcc87c8cd7f33e46cdca586",
       "tree": "fab0df360f54764e29a4c878a8adeeb57a240480",
       "base": "46bf0982239f514e19b800003f8eb5024bc74807",
-      "tested_commit": null,
-      "stage": "stacked_candidate_local_targeted_tested",
-      "hosted_runs": [],
+      "tested_commit": "68e6fc53a4ebca8c653ab1ecbad56930acb69115",
+      "stage": "stacked_candidate_hosted_tested",
+      "hosted_runs": [
+        52600508797,
+        52600508800,
+        52600508812
+      ],
       "artifact": null,
       "scope_ids": [
         "ABCOMM-REQ-B03",
@@ -197,7 +202,34 @@
       "tests": {
         "local_completion_regressions_pass": 10
       },
-      "limitations": "Final candidate corrects test import after earlier 200-test engineering run and 3 actual synthetic build/test cycles on prior head94888d0; final hosted rerun pending. No independent reviewer or production execution.",
+      "limitations": "Final exact candidate all hosted workflows green, including synthetic build/test cycles; no independent reviewer or production execution.",
+      "independently_verified": false,
+      "functionally_accepted": false
+    },
+    {
+      "repo": "jayprophit/Agent-Bridge",
+      "pr": 24,
+      "head": "66157f726c1439b1e6de0dfd2f54ad4036cf13ab",
+      "tree": "146e48eee5c7f911cc1c62cbad9cb6e3d0ddb205",
+      "base": "5dbf7427f14c87429bcc87c8cd7f33e46cdca586",
+      "tested_commit": "c31de95ca97f274475a053587e7f06bdd0a8ce29",
+      "stage": "stacked_candidate_hosted_tested",
+      "hosted_runs": [
+        52601628370,
+        52601628420,
+        52601628338
+      ],
+      "artifact": null,
+      "scope_ids": [
+        "ABCOMM-REQ-B03",
+        "ABCOMM-REQ-B04",
+        "ABCOMM-REQ-B26"
+      ],
+      "tests": {
+        "local_engineering_pass": 206,
+        "local_review_route_regressions_pass": 6
+      },
+      "limitations": "Exact verified inbound/report digest and authorized delivered adapter route; prior dependencies remain unmerged; no production connection or independent functional acceptance.",
       "independently_verified": false,
       "functionally_accepted": false
     }

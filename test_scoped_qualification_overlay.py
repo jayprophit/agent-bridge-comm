@@ -37,4 +37,17 @@ class ScopeOverlay(unittest.TestCase):
             self.assertFalse(row["flags"]["independently_verified"])
             self.assertFalse(row["flags"]["functionally_accepted"])
 
+    def test_stack_preflight_keeps_compatibility_experiment_distinct(self):
+        d=json.loads((ROOT/"qualification/stack-integration-preflight.json").read_bytes())
+        self.assertEqual(d["bridge"]["pr_order"],[19,20,21,22,23,24])
+        self.assertEqual(d["comm"]["pr_order"],[62,63,64,65])
+        self.assertTrue(HEX.fullmatch(d["bridge"]["result_tree"]))
+        self.assertTrue(HEX.fullmatch(d["comm"]["result_tree"]))
+        x=d["targeted_audit"]
+        self.assertEqual(x["existing_pin_gate_with_integrated_comm"],"rejected")
+        self.assertLess(x["old_comm_original_pin_criteria_passed"],x["criteria_total"])
+        self.assertTrue(x["local_integrated_experiment_required_pin_override"])
+        for k in ("independently_verified","functionally_accepted","production_ready"):
+            self.assertIs(d[k],False)
+
 if __name__=="__main__":unittest.main()
