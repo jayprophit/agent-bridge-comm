@@ -9,7 +9,14 @@
       "bab51f699b599df814d2e517384f66f85bc4778e",
       "66157f726c1439b1e6de0dfd2f54ad4036cf13ab"
     ],
-    "pr_order": [19, 20, 21, 22, 23, 24],
+    "pr_order": [
+      19,
+      20,
+      21,
+      22,
+      23,
+      24
+    ],
     "result_tree": "b40151f6b845f50d803eea0a36e8fe64a0fe10d4",
     "conflicts": [],
     "engineering_unit_and_tls_passed": 206,
@@ -24,9 +31,16 @@
       "f64c55fa67dce026600b7aadc63aa978887003ec",
       "f772d3fc256eeb1d21feb904a7592b8c305c35"
     ],
-    "pr_order": [62, 63, 64, 65],
+    "pr_order": [
+      62,
+      63,
+      64,
+      65
+    ],
     "result_tree": "6cfe2d26345cf486111250d2eae1564884703a74",
-    "conflicts": [".github/workflows/comm-live-qualification.yml"],
+    "conflicts": [
+      ".github/workflows/comm-live-qualification.yml"
+    ],
     "local_resolution": "union both unit manifest selector lists, preserving all new gate tests",
     "unit_passed": 103,
     "unit_expected_skip": 1,
@@ -43,7 +57,16 @@
     "local_integrated_experiment_required_pin_override": true,
     "original_pin_report_sha256": "d71a9d7963b9372cd9602fa3226ea32de4f6f3cdac6c0ceea2093ba5964b9b30",
     "local_compatibility_report_sha256": "f8bfea4c9e766f2c6c4474831fdf6a182ba3e2e0167f5e54ab98b804a1860aee",
-    "required_resolution": "After approved actual Comm merges, repin BOTH Bridge targeted workflow checkout and tool PINS to a verified actual compatible main revision/tree. Rerun original pin gate and exact selectors with no override before merging the affected Bridge candidates."
+    "required_resolution": "After approved actual Comm merges, repin BOTH Bridge targeted workflow checkout and tool PINS to a verified actual compatible main revision/tree. Rerun original pin gate and exact selectors with no override before merging the affected Bridge candidates.",
+    "sequential_step21_local_repin": {
+      "bridge_tree": "54550bf1c0494fa931f6a134843419bcff08176a",
+      "actual_qualified_comm_main": "e89d145a3b2210d8fb37a2885c363624609ec5a2",
+      "comm_tree": "e97b30fe601217d0d5675457a2098b88317e7f9d",
+      "exact_pin_gate_enabled": true,
+      "criteria_passed": 6,
+      "report_sha256": "31b051e90d8879bb4f426550fad239e806f608c11ef8a63c6f634751e4691686",
+      "scope": "Local exact #19/#20/#21 merge rehearsal with both dependency pins updated, not actual remote merge or hosted qualification."
+    }
   },
   "independently_verified": false,
   "functionally_accepted": false,

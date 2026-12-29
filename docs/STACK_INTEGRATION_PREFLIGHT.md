@@ -32,3 +32,15 @@ repin the workflow and tool together to the actual approved, post-merge
 qualified Comm revision/tree and rerun all exact selectors with the pin check
 enabled. Do not waive the macOS or owner-approval prerequisite. No deployment,
 production communication, or independent acceptance is proven.
+
+
+**Sequential #21 remediation rehearsed.** In another disposable checkout we
+merged the exact #19, #20 and #21 commits in order, changed both old Comm pins
+to the already-qualified actual #61 main revision and tree, and executed the
+original targeted qualification tool with its pin gate enabled. All six
+scoped criteria passed without overriding the pin check. This is a concrete
+local repair recipe, not a published Bridge merge. Retarget against actual
+main only after the prior macOS qualification and dependent approval gates;
+then apply the two exact pin changes and rerun hosted qualification. For #22
+and later repeat the same explicit procedure against their compatible
+postmerge Comm revisions. The later service stacks remain unapproved.
