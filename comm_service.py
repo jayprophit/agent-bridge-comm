@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import os
 import secrets
 import sqlite3
@@ -46,6 +47,18 @@ def canonical(obj: Any) -> str:
         return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
     except (TypeError, ValueError) as e:
         raise ServiceError("not JSON-safe: " + str(e)[:60])
+
+
+def _finite_timestamp(value: Any) -> float:
+    if type(value) not in (int, float):
+        raise ServiceError("invalid expires_at")
+    try:
+        number = float(value)
+    except (ValueError, OverflowError):
+        raise ServiceError("invalid expires_at") from None
+    if not math.isfinite(number):
+        raise ServiceError("invalid expires_at")
+    return number
 
 
 def _digest(text: str) -> str:
@@ -137,7 +150,7 @@ class CommService:
         cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(messages)")}
         for name, decl in (("key_id", "TEXT"), ("expires_at", "REAL"),
                            ("lease_owner", "TEXT"), ("lease_until", "REAL"),
-                           ("payload_enc", "TEXT")):
+                           ("payload_enc", "TEXT"), ("signature_version", "INTEGER NOT NULL DEFAULT 1")):
             if name not in cols:
                 self._conn.execute(f"ALTER TABLE messages ADD COLUMN {name} {decl}")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_inbox ON messages(recipient, sequence)")
@@ -175,7 +188,7 @@ class CommService:
         self._conn.execute("""CREATE TABLE IF NOT EXISTS rate_events (
             agent_id TEXT NOT NULL, ts REAL NOT NULL)""")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_rate ON rate_events(agent_id, ts)")
-        self._conn.execute("UPDATE schema_version SET version=3")
+        self._conn.execute("UPDATE schema_version SET version=4")
 
     def close(self) -> None:
         self._conn.close()
@@ -186,9 +199,10 @@ class CommService:
         _check_text("agent_id", agent_id)
         if not isinstance(token, str) or len(token) < 12:
             raise ServiceError("token must be at least 12 characters")
-        if expires_at is not None and (not isinstance(expires_at, (int, float))
-                                       or isinstance(expires_at, bool) or expires_at <= self.clock()):
-            raise ServiceError("invalid expires_at")
+        if expires_at is not None:
+            expires_at = _finite_timestamp(expires_at)
+            if expires_at <= self.clock():
+                raise ServiceError("invalid expires_at")
         scopes_set = set(scopes or ())
         if not scopes_set or not scopes_set <= SCOPES:
             raise ServiceError("invalid scopes")
@@ -300,9 +314,22 @@ class CommService:
                     "reply_to": row.get("reply_to"), "dedupe_key": row.get("dedupe_key")}
             sig = row.get("signature")
             kid = row.get("key_id")
+            version = row.get("signature_version", 1)
+            if type(version) is not int or version not in (1, 2):
+                return False
+            expiry = row.get("expires_at")
+            if version == 1 and expiry is not None:
+                # Historic v1 expiry was not bound by the signature.
+                return False
+            if version == 2:
+                expiry = _finite_timestamp(expiry) if expiry is not None else None
+                body.update(signature_version=2, message_id=_check_text("message_id", row["message_id"]),
+                            expires_at=expiry, key_id=kid)
             revoked = {r["key_id"] for r in self._conn.execute("SELECT key_id FROM revoked_keys")}
             if sig is None:
-                return not self.keys
+                return not self.keys and not revoked and kid is None
+            if version == 2 and not isinstance(kid, str):
+                return False
             if not isinstance(sig, str) or not sig.isascii() or len(sig) != 64:
                 return False
             # A specified key identity must be trusted; only legacy rows with
@@ -371,23 +398,32 @@ class CommService:
     def send(self, sender: str, recipient: str, act: str, payload: Any, *,
              message_id: str | None = None, correlation_id: str | None = None,
              reply_to: str | None = None, dedupe_key: str | None = None,
-             expires_at: float | None = None) -> dict[str, Any]:
+             expires_at: float | None = None, signature_version: int | None = None) -> dict[str, Any]:
         _check_text("sender", sender); _check_text("recipient", recipient)
-        if act not in ACTS:
+        if not isinstance(act, str) or act not in ACTS:
             raise ServiceError("unknown act")
         for name, v in (("correlation_id", correlation_id), ("reply_to", reply_to),
                         ("dedupe_key", dedupe_key)):
             if v is not None: _check_text(name, v)
         now = self.clock()
         if expires_at is not None:
-            if not isinstance(expires_at, (int, float)) or isinstance(expires_at, bool) or expires_at <= now:
-                raise ServiceError("invalid or past expires_at")
+            expires_at = _finite_timestamp(expires_at)
+        version = (2 if expires_at is not None else 1) if signature_version is None else signature_version
+        if type(version) is not int or version not in (1, 2) or (version == 1 and expires_at is not None):
+            raise ServiceError("invalid signature_version for expiry")
         ptext = canonical(payload)
-        if len(ptext) > MAX_PAYLOAD:
+        try:
+            payload_bytes = ptext.encode("utf-8")
+        except UnicodeError:
+            raise ServiceError("payload is not UTF-8") from None
+        if len(payload_bytes) > MAX_PAYLOAD:
             raise ServiceError("payload too large")
         pdigest = _digest(ptext)
         if message_id is None:
             seed = canonical([sender, recipient, act, pdigest, correlation_id, reply_to, dedupe_key])
+            if version == 2:
+                seed = canonical([sender, recipient, act, pdigest, correlation_id, reply_to,
+                                  dedupe_key, version, expires_at])
             message_id = "msg-" + _digest(seed)[:24]
         elif not isinstance(message_id, str) or not message_id.strip() or len(message_id) > MAX_FIELD:
             raise ServiceError("invalid message_id")
@@ -395,26 +431,38 @@ class CommService:
                 "payload_digest": pdigest, "correlation_id": correlation_id,
                 "reply_to": reply_to, "dedupe_key": dedupe_key}
         with self._lock:
-            backlog = self._conn.execute(
-                "SELECT COUNT(*) c FROM messages WHERE status IN ('queued','delivering')").fetchone()["c"]
-            if backlog >= self.max_queue:
-                return {"ok": False, "duplicate": False, "error": "QUEUE_FULL"}
             self._conn.execute("BEGIN IMMEDIATE")
             try:
-                existing = self._conn.execute(
+                existing = list(self._conn.execute(
                     "SELECT * FROM messages WHERE message_id=? OR (dedupe_key IS NOT NULL AND dedupe_key=?)",
-                    (message_id, dedupe_key)).fetchone()
-                if existing is not None:
-                    same = ((existing["message_id"] == message_id or
-                             (dedupe_key is not None and existing["dedupe_key"] == dedupe_key))
-                            and existing["sender"] == sender and existing["recipient"] == recipient
-                            and existing["act"] == act and existing["payload_digest"] == pdigest)
+                    (message_id, dedupe_key)))
+                if existing:
+                    same = len(existing) == 1 and all(existing[0][key] == value for key, value in
+                        (("message_id", message_id), ("dedupe_key", dedupe_key), ("sender", sender),
+                         ("recipient", recipient), ("act", act), ("payload_digest", pdigest),
+                         ("correlation_id", correlation_id), ("reply_to", reply_to),
+                         ("expires_at", expires_at), ("signature_version", version)))
+                    # Never disclose another sender's message ID on a conflict.
+                    result = ({"ok": True, "duplicate": True, "message_id": message_id,
+                               "status": existing[0]["status"], "signature_version": version,
+                               "expires_at": expires_at} if same else
+                              {"ok": False, "duplicate": False, "error": "CONFLICT_REPLAY"})
                     self._conn.execute("COMMIT")
-                    if same:
-                        return {"ok": True, "duplicate": True, "message_id": existing["message_id"],
-                                "status": existing["status"]}
-                    return {"ok": False, "duplicate": False, "error": "CONFLICT_REPLAY",
-                            "message_id": existing["message_id"]}
+                    return result
+                if expires_at is not None and expires_at <= self.clock():
+                    raise ServiceError("past expires_at")
+                revoked = {r["key_id"] for r in self._conn.execute("SELECT key_id FROM revoked_keys")}
+                if self.active_key_id in revoked or (self.active_key_id is None and revoked):
+                    raise ServiceError("NO_ACTIVE_SIGNING_KEY")
+                backlog = self._conn.execute(
+                    "SELECT COUNT(*) c FROM messages WHERE status IN ('queued','delivering') "
+                    "AND (expires_at IS NULL OR expires_at>?)", (self.clock(),)).fetchone()["c"]
+                if backlog >= self.max_queue:
+                    self._conn.execute("COMMIT")
+                    return {"ok": False, "duplicate": False, "error": "QUEUE_FULL"}
+                if version == 2:
+                    body.update(signature_version=2, message_id=message_id,
+                                expires_at=expires_at, key_id=self.active_key_id)
                 sig = self._sign(body)
                 stored_payload = ptext
                 payload_enc = None
@@ -423,16 +471,15 @@ class CommService:
                     try:
                         enc = self.crypto.encrypt(ptext.encode("utf-8"), aad=aad)
                     except Exception as e:
-                        self._conn.execute("ROLLBACK")
-                        raise ServiceError("ENCRYPTION_FAILED: " + str(e)[:60])
+                        raise ServiceError("ENCRYPTION_FAILED: " + str(e)[:60]) from None
                     payload_enc = canonical(enc)
                     stored_payload = "null"
                 self._conn.execute(
                     """INSERT INTO messages(message_id,dedupe_key,sender,recipient,act,payload,payload_enc,
-                       payload_digest,signature,key_id,correlation_id,reply_to,status,expires_at,created_at,updated_at)
-                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?)""",
+                       payload_digest,signature,key_id,correlation_id,reply_to,status,expires_at,created_at,updated_at,signature_version)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?,?)""",
                     (message_id, dedupe_key, sender, recipient, act, stored_payload, payload_enc,
-                     pdigest, sig, self.active_key_id, correlation_id, reply_to, expires_at, now, now))
+                     pdigest, sig, self.active_key_id, correlation_id, reply_to, expires_at, now, now, version))
                 self._audit_tx("message_queued", {"message_id": message_id, "sender": sender,
                                                   "recipient": recipient, "act": act})
                 self._conn.execute("COMMIT")
@@ -441,7 +488,8 @@ class CommService:
                 raise
         row = self._conn.execute("SELECT sequence FROM messages WHERE message_id=?", (message_id,)).fetchone()
         return {"ok": True, "duplicate": False, "message_id": message_id,
-                "sequence": row["sequence"], "status": "queued"}
+                "sequence": row["sequence"], "status": "queued",
+                "signature_version": version, "expires_at": expires_at}
 
     def deliver_pending(self, adapter: Callable[[dict[str, Any]], Any] | None = None,
                         worker_id: str | None = None) -> dict[str, int]:
@@ -461,6 +509,9 @@ class CommService:
                     if r is None:
                         self._conn.execute("COMMIT")
                         continue
+                    if r["expires_at"] is not None and r["expires_at"] <= self.clock():
+                        self._conn.execute("COMMIT")
+                        continue
                     msg = self._row(r)
                     cur = self._conn.execute(
                         "UPDATE messages SET status='delivering', lease_owner=?, lease_until=?, updated_at=? WHERE message_id=? AND status='queued'",
@@ -477,6 +528,10 @@ class CommService:
                     raise ServiceError("MESSAGE_INTEGRITY_FAILED")
                 # Preserve local delivery of historical unsigned v1 records,
                 # but do not pass unverified messages to an external adapter.
+                if msg.get("expires_at") is not None and msg["expires_at"] <= self.clock():
+                    raise ServiceError("MESSAGE_EXPIRED")
+                if adapter is not None and msg.get("signature") is None:
+                    raise ServiceError("MESSAGE_SIGNATURE_REQUIRED")
                 if msg.get("signature") is not None or adapter is not None:
                     if not self.verify(msg):
                         raise ServiceError("MESSAGE_SIGNATURE_INVALID")
@@ -553,7 +608,7 @@ class CommService:
         r = self._conn.execute("SELECT * FROM messages WHERE message_id=?", (message_id,)).fetchone()
         return self._row(r) if r else None
 
-    def ack(self, message_id: str, recipient: str) -> dict[str, Any]:
+    def ack(self, message_id: str, recipient: str, *, expected_signature: str | None = None) -> dict[str, Any]:
         _check_text("recipient", recipient)
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
@@ -563,8 +618,25 @@ class CommService:
                     self._conn.execute("COMMIT"); return {"ok": False, "error": "NOT_FOUND"}
                 if r["recipient"] != recipient:
                     self._conn.execute("COMMIT"); return {"ok": False, "error": "NOT_RECIPIENT"}
+                if r["status"] != "acked" and r["expires_at"] is not None and r["expires_at"] <= self.clock():
+                    self._conn.execute("COMMIT"); return {"ok": False, "error": "MESSAGE_EXPIRED"}
+                # A signed v2 ACK must identify the exact signed row, not just
+                # its reusable message ID. This closes a verify/persist/ACK race.
+                if expected_signature is not None or (r["signature_version"] == 2 and r["signature"] is not None):
+                    if (not isinstance(expected_signature, str) or not expected_signature.isascii()
+                            or not isinstance(r["signature"], str)
+                            or not hmac.compare_digest(expected_signature, r["signature"])):
+                        self._conn.execute("COMMIT"); return {"ok": False, "error": "ACK_SIGNATURE_MISMATCH"}
                 if r["status"] == "acked":
                     self._conn.execute("COMMIT"); return {"ok": True, "duplicate": True, "message_id": message_id}
+                try:
+                    message = self._row(r)
+                except (ServiceError, ValueError, UnicodeError, RecursionError):
+                    self._conn.execute("COMMIT"); return {"ok": False, "error": "MESSAGE_INTEGRITY_FAILED"}
+                if not self._payload_matches(message):
+                    self._conn.execute("COMMIT"); return {"ok": False, "error": "MESSAGE_INTEGRITY_FAILED"}
+                if not self.verify(message):
+                    self._conn.execute("COMMIT"); return {"ok": False, "error": "MESSAGE_SIGNATURE_INVALID"}
                 if r["status"] not in ("delivered", "queued", "delivering"):
                     self._conn.execute("COMMIT"); return {"ok": False, "error": "BAD_STATE"}
                 self._conn.execute("UPDATE messages SET status='acked', updated_at=? WHERE message_id=?",
@@ -580,8 +652,9 @@ class CommService:
 
     def retry_dead(self, message_id: str) -> dict[str, Any]:
         cur = self._conn.execute(
-            "UPDATE messages SET status='queued', attempts=0, last_error=NULL, updated_at=? WHERE message_id=? AND status='dead'",
-            (self.clock(), message_id))
+            "UPDATE messages SET status='queued', attempts=0, last_error=NULL, updated_at=? "
+            "WHERE message_id=? AND status='dead' AND (expires_at IS NULL OR expires_at>?)",
+            (self.clock(), message_id, self.clock()))
         return {"ok": cur.rowcount == 1, "message_id": message_id}
 
     def sync(self, recipient: str, since_sequence: int = 0) -> dict[str, Any]:

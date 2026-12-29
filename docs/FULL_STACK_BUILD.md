@@ -82,7 +82,7 @@ Run server (operator action, not auto-started): `COMM_API_TOKEN=... COMM_SIGNING
 | ABC-S019 | Partial + tested | `anchor_audit(label)` stores seq+hash in `audit_anchors`; `verify_audit()` detects truncation and anchor mismatch. External independent anchoring (e.g., separate system/log) not implemented. |
 | ABC-S020 | Implemented + tested | `revoke_key(key_id)` persisted in `revoked_keys`; verification rejects revoked-key signatures; rotation still supported. |
 | ABC-S021 | Implemented + tested | Agent `expires_at` enforced in `authenticate`; `provision_token()` uses `secrets.token_urlsafe(32)` and stores only hash, returns secret once. |
-| ABC-S022 | Tested | Migration test from v1 schema (no key_id/expires_at/lease columns) upgrades to schema_version 3 preserving existing messages. |
+| ABC-S022 | Tested | Migration test from v1 schema (no key_id/expires_at/lease columns) upgrades to schema_version 4 preserving existing messages (legacy signature version 1). |
 | ABC-S023 | Partial + tested | `max_queue` bound returns `QUEUE_FULL` (HTTP 503), payload/size caps, `purge_expired()`, `prune_acked()`; disk quota/monitoring not implemented. |
 | ABC-S024 | Implemented + tested | `DbRateLimiter`: SQLite shared sliding-window limiter across multiple service instances/DB connections. |
 | ABC-S025 | Partial | Server optional TLS>=1.2 wrapper + `verified_tls_context()` client context (CERT_REQUIRED, check_hostname=True, TLS>=1.2). Not live-tested with certificates/hostname on a clean runner. |
