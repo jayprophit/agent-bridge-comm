@@ -81,10 +81,15 @@ def evaluate(evidence_dir, manifest):
     digests = {}
     for root, _, files in os.walk(evidence_dir):
         for name in files:
-            if name == "gate_result.json": continue
             p = os.path.join(root, name)
-            digests[os.path.relpath(p, evidence_dir)] = sha256(p)
+            relative = os.path.relpath(p, evidence_dir)
+            # Generated gate outputs cannot attest to their final own bytes:
+            # gate.log is written by tee while this function is still running.
+            if relative in ("gate_result.json", "gate.log"):
+                continue
+            digests[relative] = sha256(p)
     return {"ok": not failures, "failures": failures, "evidence_digests_sha256": digests,
+            "excluded_generated_outputs": ["gate_result.json", "gate.log"],
             "checked_at": __import__("time").strftime("%Y-%m-%dT%H:%M:%SZ", __import__("time").gmtime())}
 
 def write_fixture(d):

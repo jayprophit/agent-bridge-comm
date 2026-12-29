@@ -281,24 +281,42 @@ class CommService:
             out["payload"] = json.loads(out["payload"])
         return out
 
+    @staticmethod
+    def _payload_matches(row: dict[str, Any]) -> bool:
+        """Recompute the digest over the decoded payload, not its stored claim."""
+        try:
+            digest = row["payload_digest"]
+            return (isinstance(digest, str) and digest.isascii() and len(digest) == 64
+                    and hmac.compare_digest(_digest(canonical(row["payload"])), digest))
+        except (KeyError, TypeError, ValueError, UnicodeError, RecursionError):
+            return False
+
     def verify(self, row: dict[str, Any]) -> bool:
-        body = {"sender": row["sender"], "recipient": row["recipient"], "act": row["act"],
-                "payload_digest": row["payload_digest"], "correlation_id": row.get("correlation_id"),
-                "reply_to": row.get("reply_to"), "dedupe_key": row.get("dedupe_key")}
-        sig = row.get("signature")
-        revoked = {r["key_id"] for r in self._conn.execute("SELECT key_id FROM revoked_keys")}
-        if sig is None:
-            return not self.keys
-        if not isinstance(sig, str):
+        if not isinstance(row, dict) or not self._payload_matches(row):
             return False
-        if row.get("key_id") in revoked:
+        try:
+            body = {"sender": row["sender"], "recipient": row["recipient"], "act": row["act"],
+                    "payload_digest": row["payload_digest"], "correlation_id": row.get("correlation_id"),
+                    "reply_to": row.get("reply_to"), "dedupe_key": row.get("dedupe_key")}
+            sig = row.get("signature")
+            kid = row.get("key_id")
+            revoked = {r["key_id"] for r in self._conn.execute("SELECT key_id FROM revoked_keys")}
+            if sig is None:
+                return not self.keys
+            if not isinstance(sig, str) or not sig.isascii() or len(sig) != 64:
+                return False
+            # A specified key identity must be trusted; only legacy rows with
+            # no key identity can use the legacy historical-key lookup.
+            if kid is not None:
+                if not isinstance(kid, str) or kid in revoked or kid not in self.keys:
+                    return False
+                candidates = [kid]
+            else:
+                candidates = [k for k in self.keys if k not in revoked]
+            return any(hmac.compare_digest(self._sign(body, key) or "", sig)
+                       for key in candidates)
+        except (KeyError, TypeError, ValueError, UnicodeError, RecursionError):
             return False
-        candidates = [row.get("key_id")] if row.get("key_id") in self.keys else [k for k in self.keys if k not in revoked]
-        for kid in candidates:
-            expected = self._sign(body, kid)
-            if expected and hmac.compare_digest(expected, sig):
-                return True
-        return False
 
     # --- audit chain (ABC-S012) -------------------------------------------
     def _audit_tx(self, event_type: str, details: dict[str, Any]) -> None:
@@ -455,6 +473,13 @@ class CommService:
                     raise
             err = None
             try:
+                if not self._payload_matches(msg):
+                    raise ServiceError("MESSAGE_INTEGRITY_FAILED")
+                # Preserve local delivery of historical unsigned v1 records,
+                # but do not pass unverified messages to an external adapter.
+                if msg.get("signature") is not None or adapter is not None:
+                    if not self.verify(msg):
+                        raise ServiceError("MESSAGE_SIGNATURE_INVALID")
                 if adapter is not None:
                     res = adapter(msg)
                     if res is False:

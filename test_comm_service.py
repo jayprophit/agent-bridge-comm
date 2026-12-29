@@ -52,6 +52,25 @@ class ServiceTests(unittest.TestCase):
         self.assertFalse(other.verify(self.svc.get(r["message_id"])))
         other.close()
 
+    def test_signature_verification_binds_actual_payload(self):
+        mid = self.svc.send("pi", "kai", "INFORM", {"value": 1})["message_id"]
+        original = self.svc.get(mid)
+        self.assertTrue(self.svc.verify(original))
+        self.assertFalse(self.svc.verify(dict(original, payload={"value": 2})))
+        self.assertFalse(self.svc.verify(dict(original, payload_digest="bad")))
+        self.assertFalse(self.svc.verify(dict(original, signature="é" * 64)))
+        self.assertFalse(self.svc.verify(dict(original, key_id="unknown")))
+
+    def test_delivery_rejects_invalid_payload_before_external_adapter(self):
+        mid = self.svc.send("pi", "kai", "INFORM", {"value": 1})["message_id"]
+        self.svc._conn.execute("UPDATE messages SET payload=? WHERE message_id=?",
+                               ('{"value":2}', mid))
+        delivered = []
+        self.assertEqual(self.svc.deliver_pending(delivered.append),
+                         {"delivered": 0, "failed": 1})
+        self.assertEqual(delivered, [])
+        self.assertNotEqual(self.svc.get(mid)["status"], "delivered")
+
     def test_dead_letter_retry_and_health(self):
         self.svc.send("pi", "kai", "INFORM", {"x": 1})
         def bad_adapter(msg): raise RuntimeError("network down")
