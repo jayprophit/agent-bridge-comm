@@ -160,10 +160,16 @@ def handle_api(service: CommService, method: str, path: str, query: dict,
             row = service.get(mid)
             if row is None:
                 return _json(404, {"ok": False, "error": "NOT_FOUND"})
-            if "read_all" not in scopes and agent_id not in (row.get("sender"), row.get("recipient")):
+            if "read_all" not in scopes and agent_id != row.get("recipient"):
                 return _json(403, {"ok": False, "error": "FORBIDDEN"})
             return _json(200, {"ok": True, "message": row, "signature_valid": service.verify(row)})
         if method == "POST" and path == "/api/messages":
+            for field in ("sender", "recipient", "act"):
+                if not isinstance(body.get(field), str):
+                    return _json(400, {"ok": False, "error": "INVALID_FIELD_TYPE"})
+            for field in ("message_id", "correlation_id", "reply_to", "dedupe_key"):
+                if body.get(field) is not None and not isinstance(body.get(field), str):
+                    return _json(400, {"ok": False, "error": "INVALID_FIELD_TYPE"})
             if "send" not in scopes:
                 return _json(403, {"ok": False, "error": "FORBIDDEN"})
             if "admin" not in scopes and str(body.get("sender", "")) != agent_id:

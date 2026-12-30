@@ -11,7 +11,7 @@ class RecordingResult(unittest.TextTestResult):
         super().addSkip(test, reason)
 
 DEFAULT_MODULES = ["test_queue_audit", "test_queue_audit_v2", "test_comm_service", "test_comm_http",
-                   "test_comm_security", "test_comm_recovery", "test_comm_crypto",
+                   "test_comm_security", "test_comm_recovery", "test_comm_crypto", "test_comm_workers", "test_comm_strict_boundary",
                    "test_qualification_gate"]
 
 def main(argv=None):

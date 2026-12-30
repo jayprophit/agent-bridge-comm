@@ -1,6 +1,6 @@
 {
  "unittest": {
-  "min_tests": 94,
+  "min_tests": 103,
   "max_failures": 0,
   "max_errors": 0,
   "allowed_skips": [
