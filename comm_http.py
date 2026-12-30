@@ -36,6 +36,19 @@ def _json(status: int, obj) -> tuple[int, dict, bytes]:
                     "Cache-Control": "no-store", **SECURITY_HEADERS}, json.dumps(obj, sort_keys=True).encode("utf-8")
 
 
+def _no_duplicate_keys(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError("duplicate key")
+        out[k] = v
+    return out
+
+
+def _reject_constant(value):
+    raise ValueError("invalid constant")
+
+
 def _authorised(token: str | None, required: str | None) -> bool:
     if not required:
         return False
@@ -107,7 +120,8 @@ def handle_api(service: CommService, method: str, path: str, query: dict,
         if len(raw_body) > MAX_BODY:
             return _json(413, {"ok": False, "error": "BODY_TOO_LARGE"})
         try:
-            body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+            body = (json.loads(raw_body.decode("utf-8"), object_pairs_hook=_no_duplicate_keys,
+                               parse_constant=_reject_constant) if raw_body else {})
         except (ValueError, UnicodeDecodeError):
             return _json(400, {"ok": False, "error": "BAD_JSON"})
         if not isinstance(body, dict):
@@ -157,7 +171,9 @@ def handle_api(service: CommService, method: str, path: str, query: dict,
             res = service.send(str(body.get("sender", "")), str(body.get("recipient", "")),
                                str(body.get("act", "")), body.get("payload"),
                                message_id=body.get("message_id"), correlation_id=body.get("correlation_id"),
-                               reply_to=body.get("reply_to"), dedupe_key=body.get("dedupe_key"))
+                               reply_to=body.get("reply_to"), dedupe_key=body.get("dedupe_key"),
+                               expires_at=body.get("expires_at"),
+                               signature_version=body.get("signature_version"))
             if not res.get("ok"):
                 return _json(503 if res.get("error") == "QUEUE_FULL" else 409, res)
             return _json(200 if res.get("duplicate") else 201, res)
@@ -167,9 +183,11 @@ def handle_api(service: CommService, method: str, path: str, query: dict,
                 return _json(403, {"ok": False, "error": "FORBIDDEN"})
             if "admin" not in scopes and str(body.get("recipient", "")) != agent_id:
                 return _json(403, {"ok": False, "error": "FORBIDDEN_RECIPIENT"})
-            res = service.ack(mid, str(body.get("recipient", "")))
+            res = service.ack(mid, str(body.get("recipient", "")),
+                              expected_signature=body.get("expected_signature"))
             if not res.get("ok"):
-                code = {"NOT_FOUND": 404, "NOT_RECIPIENT": 403, "BAD_STATE": 409}.get(res.get("error"), 400)
+                code = {"NOT_FOUND": 404, "NOT_RECIPIENT": 403, "BAD_STATE": 409,
+                        "ACK_SIGNATURE_MISMATCH": 409}.get(res.get("error"), 400)
                 return _json(code, res)
             return _json(200, res)
         if method == "POST" and path.startswith("/api/message/") and path.endswith("/retry"):

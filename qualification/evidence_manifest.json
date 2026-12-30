@@ -34,7 +34,14 @@
    "encrypted_send",
    "encrypted_roundtrip",
    "plaintext_not_stored",
-   "plaintext_absent_from_db_file"
+   "plaintext_absent_from_db_file",
+   "v2_expiring_send",
+   "v2_signed_metadata",
+   "metadata_replay_conflict",
+   "duplicate_json_rejected",
+   "v2_signature_survives_restart",
+   "v2_ack_requires_signature",
+   "v2_ack_exact_signature"
   ]
  },
  "browser": {
