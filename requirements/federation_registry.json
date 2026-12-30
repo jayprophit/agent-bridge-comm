@@ -1,0 +1,37 @@
+{
+ "registry_version": "1.0",
+ "date": "2026-12-30",
+ "note": "Declared != implemented != connected != verified. Only entries marked evidence-backed are claimed. No paid spend.",
+ "work_packages": [
+  {"id":"AB-INT-001","title":"Verify commit 8290f789 and latest CI","status":"verified_run_52686107485_success","evidence":"GitHub Actions run 52686107485 conclusion success"},
+  {"id":"AB-INT-002","title":"Complete MCP lifecycle and capability negotiation","status":"experimental_adapter_only","remaining":"initialize/version negotiation/capabilities/tools/resources/prompts/cancellation"},
+  {"id":"AB-INT-003","title":"Complete A2A discovery and task lifecycle","status":"experimental_adapter_only","remaining":"Agent Cards, tasks, artifacts, streaming, cancellation, task states"},
+  {"id":"AB-INT-004","title":"Transport security and authentication qualification","status":"partial","note":"TLS verified cert/hostname in live run; bearer token/agent scopes; external endpoint qualification outstanding"},
+  {"id":"AB-INT-005","title":"Durable messaging and restart recovery","status":"partially_qualified","evidence":"runs 52678373849/52675692522/52304322957: durable inbox/outbox, leases, supervisor restart, pending full independent verification"},
+  {"id":"AB-INT-006","title":"Cross-protocol translation and loss reporting","status":"implemented_local_core","note":"comm_translation.py 11-field loss report; protocol-level translation not implemented"},
+  {"id":"AB-INT-007","title":"Live external endpoint qualification","status":"not_started","note":"Only self-hosted clean-runner endpoints tested; no third-party MCP/A2A server tested"},
+  {"id":"AB-INT-008","title":"Ecosystem federation","status":"declared_only","note":"Registry below; no live federation connections demonstrated"},
+  {"id":"AB-INT-009","title":"Genuine multi-agent collaboration","status":"partial_runner_self_hosted","note":"Cross-repo runtime integration with adapter on clean runner; external independent agents not yet demonstrated"},
+  {"id":"AB-INT-010","title":"Independent acceptance","status":"not_started","note":"Implementation-authored CI only; no independent reviewer acceptance"},
+  {"id":"AB-INT-011","title":"Full-stack management interface","status":"implemented_local_prototype","note":"web/index.html dashboard; qualified desktop/mobile in live run; no advanced admin/settings UI"},
+  {"id":"AB-INT-012","title":"Remaining 35-batch requirements","status":"in_progress","evidence":"requirements/programme_crosswalk.json"}
+ ],
+ "ecosystem_repositories": [
+  {"name":"Agent-Bridge","role":"execution/interoperability runtime","state":"implemented_runtime_integrated","evidence":"PR #11 merged; comm_runtime_adapter.py + dynamic participants; clean-runner integration runs"},
+  {"name":"Agent-Bridge-Comm","role":"communication/transport platform","state":"implemented_qualified_components","evidence":"full-stack, crypto, workers/supervisor, gate, transports; live runs verified"},
+  {"name":"Hive Mind","role":"federation","state":"declared_unconnected","evidence":"PR #1 unmerged, 10 tests; no live comm federation"},
+  {"name":"Genesis","role":"cognitive AI system","state":"declared_unconnected"},
+  {"name":"Aetherius ONE","role":"orchestration","state":"declared_unconnected","evidence":"PR #3 unmerged, migration mismatches pending"},
+  {"name":"Aetherius OS","role":"operating environment","state":"declared_unconnected","note":"Poietek, Universal Bridge, IDE Workspace to migrate here; preserve originals until migration acceptance"},
+  {"name":"Ergynth","role":"business/autonomous organisation","state":"declared_unconnected"},
+  {"name":"MAT","role":"scientific/materials","state":"declared_unconnected"},
+  {"name":"Financial AI System","role":"commercial project","state":"declared_unconnected"},
+  {"name":"AI Supply Chain","role":"commercial project","state":"declared_unconnected"},
+  {"name":"Passive Incomes","role":"commercial project","state":"declared_unconnected"},
+  {"name":"3D Blockchain","role":"commercial project","state":"declared_unconnected"}
+ ],
+ "completion_metrics": {
+  "basis": "accepted functional requirements only; test counts/file counts not completion",
+  "note": "per-component percentages require per-repository requirement inventories; current statuses are categorical, not independent percentages"
+ }
+}
