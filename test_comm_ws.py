@@ -18,7 +18,7 @@ class WebSocketTests(unittest.TestCase):
     def test_rejects_reserved_and_oversize(self):
         with self.assertRaises(AdapterError): decode_frame(b"\xC1\x00")
         with self.assertRaises(AdapterError): encode_frame(b"x" * 70000)
-        with self.assertRaises(AdapterError): decode_frame(bytes([0x81, 126, 0xFF, 0xFF]) + b"x" * 10)
+        with self.assertRaises(AdapterError): decode_frame(bytes([0x81, 127]) + (70000).to_bytes(8, "big"))
 
     def test_url_validation(self):
         with self.assertRaises(AdapterError): WebSocketAdapter("http://x")
