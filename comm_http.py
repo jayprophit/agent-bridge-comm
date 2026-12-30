@@ -284,6 +284,15 @@ def main(argv=None) -> int:
             return 2
     service = CommService(args.db, secret=secret, crypto=crypto,
                           require_encryption=args.encryption_required)
+    runner = None
+    if args.workers or args.backup_dir:
+        from comm_workers import WorkerRunner
+        runner = WorkerRunner(service, interval=args.worker_interval,
+                              backup_dir=args.backup_dir or None,
+                              backup_interval=args.backup_interval)
+        runner.startup_recovery()
+        runner.start()
+        service.worker_runner = runner
     from comm_service import RateLimiter
     server = make_server(args.host, args.port, service, token, args.web, RateLimiter(args.rate_limit))
     if args.tls_cert or args.tls_key:
