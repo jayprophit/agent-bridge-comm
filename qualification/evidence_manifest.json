@@ -72,5 +72,22 @@
    "persistence_after_supervisor_restart",
    "graceful_shutdown_supervisor"
   ]
+ },
+ "runtime_integration": {
+  "required_checks": [
+   "runtime_server_ready",
+   "request_message_published",
+   "authenticated_message_received",
+   "sender_authority_enforced",
+   "real_bounded_task_executed",
+   "evidence_digest_recorded",
+   "signature_bound_acknowledgement",
+   "result_published",
+   "duplicate_result_suppressed",
+   "duplicate_delivery_no_reexecution",
+   "runtime_server_restarted",
+   "restart_duplicate_no_reexecution",
+   "result_survives_restart"
+  ]
  }
 }

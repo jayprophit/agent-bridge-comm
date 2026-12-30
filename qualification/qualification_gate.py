@@ -62,6 +62,22 @@ def evaluate(evidence_dir, manifest):
                 for name in manifest["supervision"]["required_checks"]:
                     if name not in byname: failures.append("MISSING_SUPERVISION_CHECK:" + name)
                     elif byname[name].get("ok") is not True: failures.append("FAILED_SUPERVISION_CHECK:" + name)
+    # runtime cross-repository integration results
+    if manifest.get("runtime_integration"):
+        rp = os.path.join(evidence_dir, "runtime_integration.json")
+        if not os.path.isfile(rp):
+            failures.append("MISSING_RUNTIME_INTEGRATION_RESULTS")
+        else:
+            try: rv = json.load(open(rp))
+            except Exception: rv = None; failures.append("BAD_RUNTIME_INTEGRATION_JSON")
+            if isinstance(rv, dict):
+                need(rv.get("ok") is True, "RUNTIME_INTEGRATION_NOT_OK")
+                rres = rv.get("results", [])
+                need(rv.get("total") == len(rres) and rv.get("passed") == rv.get("total"), "RUNTIME_INTEGRATION_COUNT_MISMATCH")
+                byname = {r.get("check"): r for r in rres if isinstance(r, dict)}
+                for name in manifest["runtime_integration"]["required_checks"]:
+                    if name not in byname: failures.append("MISSING_RUNTIME_CHECK:" + name)
+                    elif byname[name].get("ok") is not True: failures.append("FAILED_RUNTIME_CHECK:" + name)
     # browser
     bp = os.path.join(evidence_dir, "browser.json")
     if not os.path.isfile(bp):
@@ -109,6 +125,7 @@ def write_fixture(d):
     m = {"unittest": {"min_tests": 2, "max_failures": 0, "max_errors": 0, "allowed_skips": [{"test_suffix": "x.skip", "reason_contains": "provider installed"}]},
          "live": {"required_checks": ["a", "b"]}, "dependencies": {"cryptography": "1.0"},
          "supervision": {"required_checks": ["sup"]},
+         "runtime_integration": {"required_checks": ["rt"]},
          "browser": {}, "secret_patterns": ["sk-[A-Za-z0-9]{20,}"]}
     json.dump({"tests_run": 2, "failures": 0, "errors": 0, "ok": True,
                "skipped": [{"test": "mod.x.skip", "reason": "provider installed on runner"}]},
@@ -120,6 +137,8 @@ def write_fixture(d):
               open(os.path.join(d, "browser.json"), "w"))
     json.dump({"ok": True, "total": 1, "passed": 1, "results": [{"check": "sup", "ok": True}]},
               open(os.path.join(d, "supervision.json"), "w"))
+    json.dump({"ok": True, "total": 1, "passed": 1, "results": [{"check": "rt", "ok": True}]},
+              open(os.path.join(d, "runtime_integration.json"), "w"))
     open(os.path.join(d, "pip-freeze.txt"), "w").write("cryptography==1.0\n")
     return m
 
@@ -134,6 +153,7 @@ def negative_control():
         "failed_live_check": lambda d, m: json.dump({"ok": True, "total": 2, "passed": 2, "results": [{"check": "a", "ok": True}, {"check": "b", "ok": False}]}, open(os.path.join(d, "live_qualification.json"), "w")),
         "browser_overflow": lambda d, m: json.dump({"ok": True, "message_visible": True, "horizontal_overflow": True, "page_errors": []}, open(os.path.join(d, "browser.json"), "w")),
         "supervision_restart_failed": lambda d, m: json.dump({"ok": False, "total": 1, "passed": 0, "results": [{"check": "sup", "ok": False}]}, open(os.path.join(d, "supervision.json"), "w")),
+        "runtime_duplicate_executed": lambda d, m: json.dump({"ok": False, "total": 1, "passed": 0, "results": [{"check": "rt", "ok": False}]}, open(os.path.join(d, "runtime_integration.json"), "w")),
         "wrong_dependency": lambda d, m: open(os.path.join(d, "pip-freeze.txt"), "w").write("cryptography==9.9\n"),
         "secret_leak": lambda d, m: open(os.path.join(d, "leak.txt"), "w").write("sk-" + "A" * 24),
     }

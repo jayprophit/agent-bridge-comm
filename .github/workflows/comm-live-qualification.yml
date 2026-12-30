@@ -46,6 +46,17 @@ jobs:
         run: |
           set -euo pipefail
           python qualification/run_supervision_qualification.py 2>&1 | tee evidence/supervision.log
+      - name: Checkout pinned Agent-Bridge runtime adapter
+        uses: actions/checkout@v4
+        with:
+          repository: jayprophit/Agent-Bridge
+          ref: 1f3a350fcba7489bf618e6f9104eacd101523916
+          path: agent-bridge-src
+      - name: Cross-repository runtime integration (Comm server + Agent-Bridge adapter)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python qualification/run_runtime_integration.py --agent-bridge agent-bridge-src 2>&1 | tee evidence/runtime_integration.log
       - name: Qualification gate negative control (injected failures must be rejected)
         shell: bash
         run: |
