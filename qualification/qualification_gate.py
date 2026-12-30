@@ -87,7 +87,7 @@ def evaluate(evidence_dir, manifest):
     pats = [(p, re.compile(p)) for p in manifest.get("secret_patterns", [])]
     for root, _, files in os.walk(evidence_dir):
         for name in files:
-            if name.endswith((".png", ".sqlite3", ".zip", ".pyc")): continue
+            if name.endswith((".png", ".sqlite3", ".zip", ".pyc")) or name in {"gate_result.json", "gate.log", "negative_control.json", "negative_control.log"}: continue
             p = os.path.join(root, name)
             try: text = open(p, encoding="utf-8", errors="replace").read()
             except Exception: continue
@@ -95,9 +95,10 @@ def evaluate(evidence_dir, manifest):
                 if rx.search(text):
                     failures.append("SECRET_PATTERN_HIT:" + os.path.relpath(p, evidence_dir) + ":" + label[:20])
     digests = {}
+    gate_outputs = {"gate_result.json", "gate.log", "negative_control.json", "negative_control.log"}
     for root, _, files in os.walk(evidence_dir):
         for name in files:
-            if name == "gate_result.json": continue
+            if name in gate_outputs: continue
             p = os.path.join(root, name)
             digests[os.path.relpath(p, evidence_dir)] = sha256(p)
     return {"ok": not failures, "failures": failures, "evidence_digests_sha256": digests,
