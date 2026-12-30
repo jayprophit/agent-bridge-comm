@@ -31,6 +31,25 @@ def evaluate(evidence_dir, manifest):
                 tid = str(s.get("test", "")); reason = str(s.get("reason", ""))
                 match = [a for a in allowed if tid.endswith(a["test_suffix"]) and a["reason_contains"].lower() in reason.lower()]
                 if not match: failures.append("UNEXPECTED_OR_UNJUSTIFIED_SKIP:" + tid[-80:])
+            if u.get("load_errors"):
+                failures.append("DISCOVERY_OR_LOAD_ERROR:" + str(u["load_errors"][:2])[:120])
+            if manifest.get("mandatory_test_ids"):
+                tests_list = u.get("tests")
+                if not isinstance(tests_list, list):
+                    failures.append("MISSING_PER_TEST_OUTCOMES")
+                    tests_list = []
+                ids = [t.get("id") for t in tests_list if isinstance(t, dict)]
+                if len(ids) != len(set(ids)) or u.get("duplicates"):
+                    failures.append("DUPLICATE_TEST_IDS")
+                outcomes = {t.get("id"): t.get("status") for t in tests_list if isinstance(t, dict)}
+                for tid in manifest.get("mandatory_test_ids", []):
+                    if tid not in outcomes:
+                        failures.append("MISSING_MANDATORY_TEST:" + tid)
+                    elif outcomes[tid] != "passed":
+                        failures.append("MANDATORY_TEST_NOT_PASSED:" + tid + ":" + str(outcomes[tid]))
+                for mod in manifest.get("expected_modules", []):
+                    if not any(str(tid).startswith(mod + ".") for tid in outcomes):
+                        failures.append("MISSING_TEST_MODULE:" + mod)
     # live results
     lp = os.path.join(evidence_dir, "live_qualification.json")
     if not os.path.isfile(lp):
@@ -126,9 +145,12 @@ def write_fixture(d):
          "live": {"required_checks": ["a", "b"]}, "dependencies": {"cryptography": "1.0"},
          "supervision": {"required_checks": ["sup"]},
          "runtime_integration": {"required_checks": ["rt"]},
+         "mandatory_test_ids": ["mod.t2"], "expected_modules": ["mod"],
          "browser": {}, "secret_patterns": ["sk-[A-Za-z0-9]{20,}"]}
     json.dump({"tests_run": 2, "failures": 0, "errors": 0, "ok": True,
-               "skipped": [{"test": "mod.x.skip", "reason": "provider installed on runner"}]},
+               "skipped": [{"test": "mod.x.skip", "reason": "provider installed on runner"}],
+               "tests": [{"id": "mod.x.skip", "status": "skipped"}, {"id": "mod.t2", "status": "passed"}],
+               "duplicates": [], "load_errors": []},
               open(os.path.join(d, "unittest-results.json"), "w"))
     json.dump({"ok": True, "total": 2, "passed": 2,
                "results": [{"check": "a", "ok": True}, {"check": "b", "ok": True}]},
@@ -146,6 +168,7 @@ def negative_control():
     """Inject one failure at a time; gate must reject every mutation."""
     results = []
     mutations = {
+        "missing_mandatory_test": lambda d, m: json.dump({"tests_run": 2, "failures": 0, "errors": 0, "ok": True, "skipped": [], "tests": [{"id": "mod.other", "status": "passed"}], "duplicates": []}, open(os.path.join(d, "unittest-results.json"), "w")),
         "unit_failure": lambda d, m: json.dump({"tests_run": 2, "failures": 1, "errors": 0, "ok": False, "skipped": []}, open(os.path.join(d, "unittest-results.json"), "w")),
         "unit_too_few_tests": lambda d, m: json.dump({"tests_run": 1, "failures": 0, "errors": 0, "ok": True, "skipped": []}, open(os.path.join(d, "unittest-results.json"), "w")),
         "unexpected_skip": lambda d, m: json.dump({"tests_run": 2, "failures": 0, "errors": 0, "ok": True, "skipped": [{"test": "mod.other.skip", "reason": "whatever"}]}, open(os.path.join(d, "unittest-results.json"), "w")),

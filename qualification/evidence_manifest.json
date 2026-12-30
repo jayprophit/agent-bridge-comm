@@ -89,5 +89,33 @@
    "restart_duplicate_no_reexecution",
    "result_survives_restart"
   ]
- }
+ },
+ "min_tests": 103,
+ "expected_modules": [
+  "test_queue_audit",
+  "test_queue_audit_v2",
+  "test_comm_service",
+  "test_comm_http",
+  "test_comm_security",
+  "test_comm_recovery",
+  "test_comm_crypto",
+  "test_comm_workers",
+  "test_comm_strict_boundary",
+  "test_comm_adapters",
+  "test_comm_transports",
+  "test_comm_ws",
+  "test_comm_a2a_mcp",
+  "test_qualification_gate"
+ ],
+ "mandatory_test_ids": [
+  "test_comm_strict_boundary.StrictBoundaryTests.test_read_scope_and_identity",
+  "test_comm_strict_boundary.StrictBoundaryTests.test_strict_json_and_typed_fields",
+  "test_comm_http.HttpTests.test_api_requires_token",
+  "test_comm_http.HttpTests.test_send_list_ack_flow",
+  "test_comm_security.SecurityTests.test_http_agent_isolation_and_scopes",
+  "test_comm_security.SecurityTests.test_audit_chain_detects_tampering",
+  "test_comm_recovery.RecoveryTests.test_execution_reconciliation_blocks_blind_rerun",
+  "test_comm_workers.WorkerTests.test_startup_recovery_requeues_abandoned_lease",
+  "test_qualification_gate.GateTests.test_negative_control_rejects_every_injected_failure"
+ ]
 }
