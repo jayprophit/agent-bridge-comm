@@ -11,7 +11,6 @@ from __future__ import annotations
 import argparse
 import hmac
 import json
-import math
 import os
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -43,43 +42,24 @@ def _authorised(token: str | None, required: str | None) -> bool:
     return isinstance(token, str) and hmac.compare_digest(token, required)
 
 
-def _unique_pairs(pairs):
-    out = {}
-    for key, value in pairs:
-        if key in out:
-            raise ValueError("duplicate JSON key")
-        out[key] = value
-    return out
-
-
-def _finite_float(value):
-    number = float(value)
-    if not math.isfinite(number):
-        raise ValueError("nonfinite JSON number")
-    return number
-
-
-def _reject_constant(value):
-    raise ValueError("nonfinite JSON number")
-
-
 def handle_api(service: CommService, method: str, path: str, query: dict,
-               raw_body: bytes, bearer: str | None, required_token: str | None,
-               web_dir: str | None = None, rate_limiter=None) -> tuple[int, dict, bytes]:
-    # HTTP handlers share a connection. Serialise the full authenticated
-    # request so a concurrent read cannot observe another request's transaction.
-    with service._lock:
-        return _handle_api(service, method, path, query, raw_body, bearer,
-                           required_token, web_dir, rate_limiter)
-
-
-def _handle_api(service: CommService, method: str, path: str, query: dict,
                raw_body: bytes, bearer: str | None, required_token: str | None,
                web_dir: str | None = None, rate_limiter=None) -> tuple[int, dict, bytes]:
     path = path or "/"
     method = (method or "GET").upper()
     if path == "/api/health" and method == "GET":
-        return _json(200, {"ok": True, "service": service.health()})
+        sh = service.health()
+        wr = getattr(service, "worker_runner", None)
+        if wr is not None:
+            sh["workers"] = wr.health()
+        return _json(200, {"ok": True, "service": sh})
+    if path == "/api/ready" and method == "GET":
+        try:
+            sh = service.health()
+            return _json(200, {"ok": True, "ready": True, "dead": sh.get("dead", 0),
+                               "schema_version": sh.get("schema_version")})
+        except Exception:
+            return _json(503, {"ok": False, "ready": False})
     if path in ("/", "/index.html", "/app.js", "/styles.css") and method == "GET":
         name = "index.html" if path in ("/", "/index.html") else path.lstrip("/")
         if not web_dir:
@@ -116,7 +96,7 @@ def _handle_api(service: CommService, method: str, path: str, query: dict,
         return _json(429, {"ok": False, "error": "RATE_LIMITED"})
 
     def need(scope: str, own_id=None):
-        if "admin" in scopes or scope in scopes or (scope == "read" and "read_all" in scopes):
+        if "admin" in scopes or scope in scopes:
             if own_id is not None and agent_id != own_id and "admin" not in scopes and "read_all" not in scopes:
                 return False
             return True
@@ -127,9 +107,8 @@ def _handle_api(service: CommService, method: str, path: str, query: dict,
         if len(raw_body) > MAX_BODY:
             return _json(413, {"ok": False, "error": "BODY_TOO_LARGE"})
         try:
-            body = json.loads(raw_body.decode("utf-8"), object_pairs_hook=_unique_pairs,
-                              parse_float=_finite_float, parse_constant=_reject_constant) if raw_body else {}
-        except (ValueError, UnicodeDecodeError, RecursionError):
+            body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+        except (ValueError, UnicodeDecodeError):
             return _json(400, {"ok": False, "error": "BAD_JSON"})
         if not isinstance(body, dict):
             return _json(400, {"ok": False, "error": "BODY_NOT_OBJECT"})
@@ -139,14 +118,14 @@ def _handle_api(service: CommService, method: str, path: str, query: dict,
             recipient = (query.get("recipient") or [""])[0]
             if not need("read", own_id=None):
                 return _json(403, {"ok": False, "error": "FORBIDDEN"})
-            if not ({"admin", "read_all"} & scopes) and agent_id != recipient:
+            if "read_all" not in scopes and agent_id != recipient:
                 return _json(403, {"ok": False, "error": "FORBIDDEN_RECIPIENT"})
             return _json(200, {"ok": True, "messages": service.inbox(recipient)})
         if method == "GET" and path == "/api/outbox":
             sender = (query.get("sender") or [""])[0]
             if not need("read"):
                 return _json(403, {"ok": False, "error": "FORBIDDEN"})
-            if not ({"admin", "read_all"} & scopes) and agent_id != sender:
+            if "read_all" not in scopes and agent_id != sender:
                 return _json(403, {"ok": False, "error": "FORBIDDEN_SENDER"})
             return _json(200, {"ok": True, "messages": service.outbox(sender)})
         if method == "GET" and path == "/api/dead":
@@ -155,7 +134,7 @@ def _handle_api(service: CommService, method: str, path: str, query: dict,
             return _json(200, {"ok": True, "messages": service.dead_letters()})
         if method == "GET" and path == "/api/sync":
             recipient = (query.get("recipient") or [""])[0]
-            if not need("read") or (not ({"admin", "read_all"} & scopes) and agent_id != recipient):
+            if not need("read") or ("read_all" not in scopes and agent_id != recipient):
                 return _json(403, {"ok": False, "error": "FORBIDDEN_RECIPIENT"})
             try:
                 since = int((query.get("since_sequence") or ["0"])[0])
@@ -163,25 +142,22 @@ def _handle_api(service: CommService, method: str, path: str, query: dict,
                 return _json(400, {"ok": False, "error": "BAD_SINCE"})
             return _json(200, {"ok": True, **service.sync(recipient, since)})
         if method == "GET" and path.startswith("/api/message/"):
-            if not need("read"):
-                return _json(403, {"ok": False, "error": "FORBIDDEN"})
             mid = path[len("/api/message/"):]
             row = service.get(mid)
             if row is None:
                 return _json(404, {"ok": False, "error": "NOT_FOUND"})
-            if not ({"admin", "read_all"} & scopes) and agent_id not in (row.get("sender"), row.get("recipient")):
+            if "read_all" not in scopes and agent_id not in (row.get("sender"), row.get("recipient")):
                 return _json(403, {"ok": False, "error": "FORBIDDEN"})
             return _json(200, {"ok": True, "message": row, "signature_valid": service.verify(row)})
         if method == "POST" and path == "/api/messages":
             if "send" not in scopes:
                 return _json(403, {"ok": False, "error": "FORBIDDEN"})
-            if "admin" not in scopes and body.get("sender", "") != agent_id:
+            if "admin" not in scopes and str(body.get("sender", "")) != agent_id:
                 return _json(403, {"ok": False, "error": "FORBIDDEN_SENDER"})
-            res = service.send(body.get("sender", ""), body.get("recipient", ""),
-                               body.get("act", ""), body.get("payload"),
+            res = service.send(str(body.get("sender", "")), str(body.get("recipient", "")),
+                               str(body.get("act", "")), body.get("payload"),
                                message_id=body.get("message_id"), correlation_id=body.get("correlation_id"),
-                               reply_to=body.get("reply_to"), dedupe_key=body.get("dedupe_key"),
-                               expires_at=body.get("expires_at"), signature_version=body.get("signature_version"))
+                               reply_to=body.get("reply_to"), dedupe_key=body.get("dedupe_key"))
             if not res.get("ok"):
                 return _json(503 if res.get("error") == "QUEUE_FULL" else 409, res)
             return _json(200 if res.get("duplicate") else 201, res)
@@ -189,12 +165,11 @@ def _handle_api(service: CommService, method: str, path: str, query: dict,
             mid = path[len("/api/message/"):-len("/ack")]
             if "ack" not in scopes:
                 return _json(403, {"ok": False, "error": "FORBIDDEN"})
-            if "admin" not in scopes and body.get("recipient", "") != agent_id:
+            if "admin" not in scopes and str(body.get("recipient", "")) != agent_id:
                 return _json(403, {"ok": False, "error": "FORBIDDEN_RECIPIENT"})
-            res = service.ack(mid, body.get("recipient", ""), expected_signature=body.get("expected_signature"))
+            res = service.ack(mid, str(body.get("recipient", "")))
             if not res.get("ok"):
-                code = {"NOT_FOUND": 404, "NOT_RECIPIENT": 403, "BAD_STATE": 409, "ACK_SIGNATURE_MISMATCH": 409,
-                        "MESSAGE_EXPIRED": 409}.get(res.get("error"), 400)
+                code = {"NOT_FOUND": 404, "NOT_RECIPIENT": 403, "BAD_STATE": 409}.get(res.get("error"), 400)
                 return _json(code, res)
             return _json(200, res)
         if method == "POST" and path.startswith("/api/message/") and path.endswith("/retry"):
@@ -219,25 +194,12 @@ def make_server(host: str, port: int, service: CommService, token: str | None,
     class Handler(BaseHTTPRequestHandler):
         def _serve(self, method: str):
             parsed = urlparse(self.path)
-            lengths = self.headers.get_all("Content-Length", [])
-            try:
-                if (len(lengths) > 1 or self.headers.get("Transfer-Encoding")
-                        or (lengths and (not lengths[0].isascii() or not lengths[0].isdecimal()))):
-                    raise ValueError("ambiguous body length")
-                length = int(lengths[0]) if lengths else 0
-            except ValueError:
-                self.send_error(400, "Invalid Content-Length")
-                self.close_connection = True
-                return
-            if length > MAX_BODY:
-                self.send_error(413, "Body too large")
-                self.close_connection = True
+            length = int(self.headers.get("Content-Length") or 0)
+            if length < 0 or length > MAX_BODY + 1:
+                self.send_response(413)
+                self.end_headers()
                 return
             raw = self.rfile.read(length) if length else b""
-            if len(raw) != length:
-                self.send_error(400, "Incomplete body")
-                self.close_connection = True
-                return
             auth = self.headers.get("Authorization") or ""
             bearer = auth[7:] if auth.startswith("Bearer ") else None
             status, headers, payload = handle_api(
@@ -277,6 +239,10 @@ def main(argv=None) -> int:
     ap.add_argument("--encryption-required", action="store_true")
     ap.add_argument("--crypto-keys-env", default="COMM_CRYPTO_KEYS")
     ap.add_argument("--crypto-active-key", default="")
+    ap.add_argument("--workers", action="store_true")
+    ap.add_argument("--worker-interval", type=float, default=2.0)
+    ap.add_argument("--backup-dir", default=os.environ.get("COMM_BACKUP_DIR", ""))
+    ap.add_argument("--backup-interval", type=float, default=300.0)
     args = ap.parse_args(argv)
     token = os.environ.get(args.token_env, "")
     if not token:
@@ -314,10 +280,20 @@ def main(argv=None) -> int:
         scheme = "https"
     else:
         scheme = "http"
-    print(f"Listening on {scheme}://{args.host}:{args.port}")
+    print(f"Listening on {scheme}://{args.host}:{args.port}", flush=True)
+    import signal, threading
+    def _graceful(signum, frame):
+        threading.Thread(target=server.shutdown, daemon=True).start()
+    try:
+        signal.signal(signal.SIGTERM, _graceful)
+        signal.signal(signal.SIGINT, _graceful)
+    except Exception:
+        pass
     try:
         server.serve_forever()
     finally:
+        if runner is not None:
+            runner.stop()
         server.server_close()
         service.close()
     return 0

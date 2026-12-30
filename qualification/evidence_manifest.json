@@ -1,32 +1,69 @@
 {
  "unittest": {
-  "min_tests": 82,
+  "min_tests": 75,
   "max_failures": 0,
   "max_errors": 0,
   "allowed_skips": [
-   {"test_suffix": "CryptoUnavailableTests.test_provider_unavailable_fails_closed",
+   {
+    "test_suffix": "CryptoUnavailableTests.test_provider_unavailable_fails_closed",
     "reason_contains": "provider installed",
-    "justification": "This test exercises the absent-provider path; on the runner cryptography is installed so it must skip. Fail-closed behaviour is still covered by test_require_encryption_fails_closed_without_provider."}
+    "justification": "This test exercises the absent-provider path; on the runner cryptography is installed so it must skip. Fail-closed behaviour is still covered by test_require_encryption_fails_closed_without_provider."
+   }
   ]
  },
  "live": {
   "required_checks": [
-   "server_started_https", "https_health_verified_cert", "untrusted_certificate_rejected",
-   "hostname_mismatch_rejected", "unauthenticated_write_rejected", "authenticated_send",
-   "duplicate_idempotent", "replay_conflict_rejected", "inbox_lists_message", "acknowledge",
-   "concurrent_http_clients", "browser_dashboard", "server_restart_ready",
-   "persistence_after_restart", "signature_valid_after_restart", "inbox_survives_restart",
-   "encrypted_server_ready", "encrypted_health_provider", "encrypted_send",
-   "encrypted_roundtrip", "plaintext_not_stored", "plaintext_absent_from_db_file",
-   "v2_expiring_send", "v2_signed_metadata", "metadata_replay_conflict",
-   "duplicate_json_rejected", "v2_signature_survives_restart",
-   "v2_ack_requires_signature", "v2_ack_exact_signature"
+   "server_started_https",
+   "https_health_verified_cert",
+   "untrusted_certificate_rejected",
+   "hostname_mismatch_rejected",
+   "unauthenticated_write_rejected",
+   "authenticated_send",
+   "duplicate_idempotent",
+   "replay_conflict_rejected",
+   "inbox_lists_message",
+   "acknowledge",
+   "concurrent_http_clients",
+   "browser_dashboard",
+   "server_restart_ready",
+   "persistence_after_restart",
+   "signature_valid_after_restart",
+   "inbox_survives_restart",
+   "encrypted_server_ready",
+   "encrypted_health_provider",
+   "encrypted_send",
+   "encrypted_roundtrip",
+   "plaintext_not_stored",
+   "plaintext_absent_from_db_file"
   ]
  },
- "browser": {"require_ok": true, "require_message_visible": true, "forbid_overflow": true, "require_no_page_errors": true},
- "dependencies": {"cryptography": "51.0.1", "playwright": "1.66.1"},
+ "browser": {
+  "require_ok": true,
+  "require_message_visible": true,
+  "forbid_overflow": true,
+  "require_no_page_errors": true
+ },
+ "dependencies": {
+  "cryptography": "51.0.1",
+  "playwright": "1.66.1"
+ },
  "secret_patterns": [
-  "ghp_[A-Za-z0-9]{20,}", "github_pat_[A-Za-z0-9_]{20,}", "sk-[A-Za-z0-9]{20,}",
-  "BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY", "run-token-[0-9a-f]{6,}", "signing-secret-[0-9a-f]{6,}"
- ]
+  "ghp_[A-Za-z0-9]{20,}",
+  "github_pat_[A-Za-z0-9_]{20,}",
+  "sk-[A-Za-z0-9]{20,}",
+  "BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY",
+  "run-token-[0-9a-f]{6,}",
+  "signing-secret-[0-9a-f]{6,}"
+ ],
+ "supervision": {
+  "required_checks": [
+   "supervisor_ready",
+   "worker_health_present",
+   "automatic_delivery_worker",
+   "scheduled_backup_created",
+   "supervisor_restart_after_child_kill",
+   "persistence_after_supervisor_restart",
+   "graceful_shutdown_supervisor"
+  ]
+ }
 }

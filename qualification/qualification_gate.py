@@ -46,6 +46,22 @@ def evaluate(evidence_dir, manifest):
             for name in manifest["live"]["required_checks"]:
                 if name not in byname: failures.append("MISSING_LIVE_CHECK:" + name)
                 elif byname[name].get("ok") is not True: failures.append("FAILED_LIVE_CHECK:" + name)
+    # supervision results
+    if manifest.get("supervision"):
+        sp = os.path.join(evidence_dir, "supervision.json")
+        if not os.path.isfile(sp):
+            failures.append("MISSING_SUPERVISION_RESULTS")
+        else:
+            try: sv = json.load(open(sp))
+            except Exception: sv = None; failures.append("BAD_SUPERVISION_JSON")
+            if isinstance(sv, dict):
+                need(sv.get("ok") is True, "SUPERVISION_NOT_OK")
+                sres = sv.get("results", [])
+                need(sv.get("total") == len(sres) and sv.get("passed") == sv.get("total"), "SUPERVISION_COUNT_MISMATCH")
+                byname = {r.get("check"): r for r in sres if isinstance(r, dict)}
+                for name in manifest["supervision"]["required_checks"]:
+                    if name not in byname: failures.append("MISSING_SUPERVISION_CHECK:" + name)
+                    elif byname[name].get("ok") is not True: failures.append("FAILED_SUPERVISION_CHECK:" + name)
     # browser
     bp = os.path.join(evidence_dir, "browser.json")
     if not os.path.isfile(bp):
@@ -81,21 +97,17 @@ def evaluate(evidence_dir, manifest):
     digests = {}
     for root, _, files in os.walk(evidence_dir):
         for name in files:
+            if name == "gate_result.json": continue
             p = os.path.join(root, name)
-            relative = os.path.relpath(p, evidence_dir)
-            # Generated gate outputs cannot attest to their final own bytes:
-            # gate.log is written by tee while this function is still running.
-            if relative in ("gate_result.json", "gate.log"):
-                continue
-            digests[relative] = sha256(p)
+            digests[os.path.relpath(p, evidence_dir)] = sha256(p)
     return {"ok": not failures, "failures": failures, "evidence_digests_sha256": digests,
-            "excluded_generated_outputs": ["gate_result.json", "gate.log"],
             "checked_at": __import__("time").strftime("%Y-%m-%dT%H:%M:%SZ", __import__("time").gmtime())}
 
 def write_fixture(d):
     os.makedirs(d, exist_ok=True)
     m = {"unittest": {"min_tests": 2, "max_failures": 0, "max_errors": 0, "allowed_skips": [{"test_suffix": "x.skip", "reason_contains": "provider installed"}]},
          "live": {"required_checks": ["a", "b"]}, "dependencies": {"cryptography": "1.0"},
+         "supervision": {"required_checks": ["sup"]},
          "browser": {}, "secret_patterns": ["sk-[A-Za-z0-9]{20,}"]}
     json.dump({"tests_run": 2, "failures": 0, "errors": 0, "ok": True,
                "skipped": [{"test": "mod.x.skip", "reason": "provider installed on runner"}]},
@@ -105,6 +117,8 @@ def write_fixture(d):
               open(os.path.join(d, "live_qualification.json"), "w"))
     json.dump({"ok": True, "message_visible": True, "horizontal_overflow": False, "page_errors": []},
               open(os.path.join(d, "browser.json"), "w"))
+    json.dump({"ok": True, "total": 1, "passed": 1, "results": [{"check": "sup", "ok": True}]},
+              open(os.path.join(d, "supervision.json"), "w"))
     open(os.path.join(d, "pip-freeze.txt"), "w").write("cryptography==1.0\n")
     return m
 
@@ -118,6 +132,7 @@ def negative_control():
         "missing_live_check": lambda d, m: json.dump({"ok": True, "total": 1, "passed": 1, "results": [{"check": "a", "ok": True}]}, open(os.path.join(d, "live_qualification.json"), "w")),
         "failed_live_check": lambda d, m: json.dump({"ok": True, "total": 2, "passed": 2, "results": [{"check": "a", "ok": True}, {"check": "b", "ok": False}]}, open(os.path.join(d, "live_qualification.json"), "w")),
         "browser_overflow": lambda d, m: json.dump({"ok": True, "message_visible": True, "horizontal_overflow": True, "page_errors": []}, open(os.path.join(d, "browser.json"), "w")),
+        "supervision_restart_failed": lambda d, m: json.dump({"ok": False, "total": 1, "passed": 0, "results": [{"check": "sup", "ok": False}]}, open(os.path.join(d, "supervision.json"), "w")),
         "wrong_dependency": lambda d, m: open(os.path.join(d, "pip-freeze.txt"), "w").write("cryptography==9.9\n"),
         "secret_leak": lambda d, m: open(os.path.join(d, "leak.txt"), "w").write("sk-" + "A" * 24),
     }
