@@ -50,7 +50,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: jayprophit/Agent-Bridge
-          ref: 1f3a350fcba7489bf618e6f9104eacd101523916
+          ref: 7364765ca2de2be5ac8d125ce44d35326111fbad
           path: agent-bridge-src
       - name: Cross-repository runtime integration (Comm server + Agent-Bridge adapter)
         shell: bash
