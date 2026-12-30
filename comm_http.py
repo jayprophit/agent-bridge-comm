@@ -209,6 +209,9 @@ def handle_api(service: CommService, method: str, path: str, query: dict,
 
 def make_server(host: str, port: int, service: CommService, token: str | None,
                 web_dir: str | None, rate_limiter=None) -> ThreadingHTTPServer:
+    import threading as _threading
+    api_lock = _threading.Lock()
+
     class Handler(BaseHTTPRequestHandler):
         def _serve(self, method: str):
             parsed = urlparse(self.path)
@@ -220,8 +223,9 @@ def make_server(host: str, port: int, service: CommService, token: str | None,
             raw = self.rfile.read(length) if length else b""
             auth = self.headers.get("Authorization") or ""
             bearer = auth[7:] if auth.startswith("Bearer ") else None
-            status, headers, payload = handle_api(
-                service, method, parsed.path, parse_qs(parsed.query), raw, bearer, token, web_dir, rate_limiter)
+            with api_lock:
+                status, headers, payload = handle_api(
+                    service, method, parsed.path, parse_qs(parsed.query), raw, bearer, token, web_dir, rate_limiter)
             self.send_response(status)
             for k, v in headers.items():
                 self.send_header(k, v)
