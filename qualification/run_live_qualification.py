@@ -87,7 +87,7 @@ def main():
                 raise RuntimeError("server did not become ready")
             st, data = call(base + "/api/health", context=ctx)
             check("https_health_verified_cert", st == 200 and data.get("ok"), data)
-            check("delivery_schema_v5", st == 200 and data.get("service", {}).get("schema_version") == 5, st)
+            check("execution_schema_v6", st == 200 and data.get("service", {}).get("schema_version") == 6, st)
             # invalid CA rejected
             try:
                 call(base + "/api/health", context=ssl.create_default_context())
