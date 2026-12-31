@@ -35,12 +35,28 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p evidence
-          python qualification/run_unittest_manifest.py test_queue_audit test_queue_audit_v2 test_comm_service test_comm_http test_comm_security test_comm_recovery test_comm_crypto test_comm_strict_boundary test_comm_inbox_pagination test_qualification_gate 2>&1 | tee evidence/unittest.log
+          python qualification/run_unittest_manifest.py test_queue_audit test_queue_audit_v2 test_comm_service test_comm_http test_comm_security test_comm_recovery test_comm_crypto test_comm_workers test_comm_strict_boundary test_comm_adapters test_comm_transports test_comm_ws test_comm_a2a_mcp test_comm_inbox_pagination test_qualification_gate 2>&1 | tee evidence/unittest.log
       - name: Live HTTPS server, recovery, encryption and browser qualification
         shell: bash
         run: |
           set -euo pipefail
           python qualification/run_live_qualification.py 2>&1 | tee evidence/live_qualification.log
+      - name: Supervision, workers, backup and automatic restart qualification
+        shell: bash
+        run: |
+          set -euo pipefail
+          python qualification/run_supervision_qualification.py 2>&1 | tee evidence/supervision.log
+      - name: Checkout pinned Agent-Bridge runtime adapter
+        uses: actions/checkout@v4
+        with:
+          repository: jayprophit/Agent-Bridge
+          ref: 7364765ca2de2be5ac8d125ce44d35326111fbad
+          path: agent-bridge-src
+      - name: Cross-repository runtime integration (Comm server + Agent-Bridge adapter)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python qualification/run_runtime_integration.py --agent-bridge agent-bridge-src 2>&1 | tee evidence/runtime_integration.log
       - name: Qualification gate negative control (injected failures must be rejected)
         shell: bash
         run: |
