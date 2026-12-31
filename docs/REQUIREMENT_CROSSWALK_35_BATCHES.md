@@ -31,7 +31,7 @@ Requirement IDs `ABCOMM-REQ-B01` … `ABCOMM-REQ-B35`. Machine-readable source: 
 | ABCOMM-REQ-B08 | B08 | Project integration: Aetherius ONE | jayprophit/agent-bridge-comm | Aetherius_One PR #3 branch | partial_unmerged | yes | 27 tests reported; 14 migration mismatches pending |
 | ABCOMM-REQ-B09 | B09 | Project integration: Aetherius OS | jayprophit/agent-bridge-comm | batches.json project map | proposed | no | Audit + integration tests |
 | ABCOMM-REQ-B10 | B10 | Project integration: Ergynth | jayprophit/agent-bridge-comm | batches.json project map | proposed | no | Audit + integration tests |
-| ABCOMM-REQ-B11 | B11 | Project integration: Hive Mind | jayprophit/agent-bridge-comm | hive-mind-rea-template PR #1 | partial_unmerged | yes | 10 tests; CI passed on PR |
+| ABCOMM-REQ-B11 | B11 | Project integration: Hive Mind | jayprophit/agent-bridge-comm | [hive-mind](https://github.com/jayprophit/hive-mind) PR #1 | partial_unmerged | yes | 10 tests; CI passed on PR |
 | ABCOMM-REQ-B12 | B12 | Project integration: MAT | jayprophit/agent-bridge-comm | batches.json project map | proposed | no | Audit + integration tests |
 | ABCOMM-REQ-B13 | B13 | SDK and external interface | jayprophit/agent-bridge-comm | docs spec only | proposed | no | SDK contract + tests |
 | ABCOMM-REQ-B14 | B14 | Performance and scalability | jayprophit/Agent-Bridge | existing CI timings only | proposed | no | Reproducible benchmark evidence |
