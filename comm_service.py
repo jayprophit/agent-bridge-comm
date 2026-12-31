@@ -36,6 +36,9 @@ ACTS = frozenset({
 SCOPES = frozenset({"read", "read_all", "send", "ack", "deliver", "admin"})
 MAX_FIELD = 200
 MAX_PAYLOAD = 400_000
+MAX_INBOX_PAGE_SIZE = 20
+MAX_INBOX_PAGE_BYTES = 1_500_000
+MAX_SEQUENCE = 2**63 - 1
 
 
 class ServiceError(ValueError):
@@ -598,6 +601,77 @@ class CommService:
         statuses = ("queued", "delivering", "delivered") + (("acked",) if include_acked else ())
         q = "SELECT * FROM messages WHERE recipient=? AND status IN (%s) AND (expires_at IS NULL OR expires_at>?) ORDER BY sequence" % ",".join("?" * len(statuses))
         return [self._row(r) for r in self._conn.execute(q, (recipient, *statuses, self.clock()))]
+
+    def inbox_page(self, recipient: str, *, after_sequence: int = 0,
+                   through_sequence: int | None = None, limit: int = MAX_INBOX_PAGE_SIZE) -> dict[str, Any]:
+        """Bounded read-only sweep of pending inbox rows.
+
+        Freeze a highwater on the first request so endless later arrivals cannot
+        prevent restarting a sweep. An unreadable or oversized legacy row is
+        represented by a sequence-only marker; it remains unacknowledged and
+        can be retried on the next sweep. No queue state changes here.
+        """
+        _check_text("recipient", recipient)
+        if (type(after_sequence) is not int or not 0 <= after_sequence <= MAX_SEQUENCE
+                or type(limit) is not int or not 1 <= limit <= MAX_INBOX_PAGE_SIZE
+                or (through_sequence is None and after_sequence != 0)
+                or (through_sequence is not None and
+                    (type(through_sequence) is not int
+                     or not after_sequence <= through_sequence <= MAX_SEQUENCE))):
+            raise ServiceError("invalid inbox page bounds")
+
+        with self._lock:
+            if through_sequence is None:
+                through_sequence = self._conn.execute(
+                    "SELECT COALESCE(MAX(sequence),0) AS highwater FROM messages WHERE recipient=?",
+                    (recipient,)).fetchone()["highwater"]
+            rows = self._conn.execute(
+                "SELECT * FROM messages WHERE recipient=? AND sequence>? AND sequence<=? "
+                "AND status IN ('queued','delivering','delivered') AND (expires_at IS NULL OR expires_at>?) "
+                "ORDER BY sequence LIMIT ?",
+                (recipient, after_sequence, through_sequence, self.clock(), limit + 1))
+            page: list[dict[str, Any]] = []
+            # Reserve ample space for the fixed page metadata and JSON delimiters.
+            remaining = MAX_INBOX_PAGE_BYTES - 1024
+            has_more = False
+            next_sequence = after_sequence
+            for row in rows:
+                if len(page) == limit:
+                    has_more = True
+                    break
+                sequence = row["sequence"]
+                marker = {"sequence": sequence, "unreadable": True}
+                try:
+                    item = self._row(row)
+                    # A client needs the verified plaintext, not the internal
+                    # storage envelope in addition to it.
+                    item.pop("payload_enc", None)
+                    size = len(json.dumps(item, sort_keys=True, allow_nan=False).encode("utf-8")) + 2
+                    if size > MAX_INBOX_PAGE_BYTES - 1024:
+                        item = marker
+                        size = len(json.dumps(item, sort_keys=True).encode("utf-8")) + 2
+                except (ServiceError, TypeError, ValueError, UnicodeError, OverflowError, RecursionError):
+                    item = marker
+                    size = len(json.dumps(item, sort_keys=True).encode("utf-8")) + 2
+                if size > remaining:
+                    has_more = True
+                    break
+                page.append(item)
+                remaining -= size
+                next_sequence = sequence
+            return {"messages": page, "after_sequence": after_sequence,
+                    "through_sequence": through_sequence, "next_sequence": next_sequence,
+                    "has_more": has_more, "page_version": 1}
+
+    def get_scoped(self, message_id: str, reader: str, *, read_all: bool = False) -> tuple[bool, dict[str, Any] | None]:
+        """Check row identity before decoding; (allowed, None) means not found."""
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM messages WHERE message_id=?", (message_id,)).fetchone()
+            if row is None:
+                return True, None
+            if not read_all and reader != row["recipient"]:
+                return False, None
+            return True, self._row(row)
 
     def outbox(self, sender: str) -> list[dict[str, Any]]:
         _check_text("sender", sender)

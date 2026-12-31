@@ -1,6 +1,6 @@
 {
  "unittest": {
-  "min_tests": 103,
+  "min_tests": 109,
   "max_failures": 0,
   "max_errors": 0,
   "allowed_skips": [
@@ -41,7 +41,10 @@
    "duplicate_json_rejected",
    "v2_signature_survives_restart",
    "v2_ack_requires_signature",
-   "v2_ack_exact_signature"
+   "v2_ack_exact_signature",
+   "bounded_inbox_page",
+   "inbox_sweep_highwater",
+   "inbox_ambiguous_query_rejected"
   ]
  },
  "browser": {
@@ -90,7 +93,7 @@
    "result_survives_restart"
   ]
  },
- "min_tests": 103,
+ "min_tests": 109,
  "expected_modules": [
   "test_queue_audit",
   "test_queue_audit_v2",
@@ -105,7 +108,8 @@
   "test_comm_transports",
   "test_comm_ws",
   "test_comm_a2a_mcp",
-  "test_qualification_gate"
+  "test_qualification_gate",
+  "test_comm_inbox_pagination"
  ],
  "mandatory_test_ids": [
   "test_comm_strict_boundary.StrictBoundaryTests.test_read_scope_and_identity",
@@ -116,6 +120,12 @@
   "test_comm_security.SecurityTests.test_audit_chain_detects_tampering",
   "test_comm_recovery.RecoveryTests.test_execution_reconciliation_blocks_blind_rerun",
   "test_comm_workers.WorkerTests.test_startup_recovery_requeues_abandoned_lease",
-  "test_qualification_gate.GateTests.test_negative_control_rejects_every_injected_failure"
+  "test_qualification_gate.GateTests.test_negative_control_rejects_every_injected_failure",
+  "test_comm_inbox_pagination.TestInboxPagination.test_acked_expired_other_recipients_excluded",
+  "test_comm_inbox_pagination.TestInboxPagination.test_corrupt_row_held_marker_allows_later_valid_row",
+  "test_comm_inbox_pagination.TestInboxPagination.test_fixed_highwater_defers_new_arrivals_until_next_sweep",
+  "test_comm_inbox_pagination.TestInboxPagination.test_response_byte_bound_and_forward_progress",
+  "test_comm_inbox_pagination.TestInboxPagination.test_scope_and_strict_query_parameters",
+  "test_comm_inbox_pagination.TestInboxPagination.test_unauthorised_get_does_not_decode_row"
  ]
 }

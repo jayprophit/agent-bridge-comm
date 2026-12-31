@@ -136,6 +136,22 @@ def main():
             with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
                 statuses = list(ex.map(send_one, range(16)))
             check("concurrent_http_clients", all(s == 201 for s in statuses), statuses)
+            # Real bounded page endpoint, fixed sweep highwater and strict query.
+            st, page = call(base + "/api/inbox-page?recipient=kai&limit=2", token=token, context=ctx)
+            check("bounded_inbox_page", st == 200 and page.get("page_version") == 1
+                  and len(page.get("messages", [])) == 2 and page.get("has_more") is True, st)
+            st_new, _ = call(base + "/api/messages", "POST", dict(msg, message_id="late-page"),
+                             token=token, context=ctx)
+            st, page2 = call(base + "/api/inbox-page?recipient=kai&limit=2&after_sequence="
+                             + str(page.get("next_sequence", -1)) + "&through_sequence="
+                             + str(page.get("through_sequence", -1)), token=token, context=ctx)
+            check("inbox_sweep_highwater", st_new == 201 and st == 200
+                  and page2.get("through_sequence") == page.get("through_sequence")
+                  and page2.get("after_sequence") == page.get("next_sequence")
+                  and all(r.get("sequence", -1) <= page.get("through_sequence", -1)
+                          and r.get("message_id") != "late-page" for r in page2.get("messages", [])), st)
+            st, _ = call(base + "/api/inbox-page?recipient=kai&limit=1&limit=2", token=token, context=ctx)
+            check("inbox_ambiguous_query_rejected", st == 400, st)
             # browser automation
             if os.environ.get("QUAL_SKIP_BROWSER") == "1":
                 check("browser_dashboard", False, "skipped by QUAL_SKIP_BROWSER")

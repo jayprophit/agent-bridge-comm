@@ -16,7 +16,7 @@ import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from comm_service import CommService, ServiceError
+from comm_service import CommService, ServiceError, MAX_INBOX_PAGE_BYTES, MAX_INBOX_PAGE_SIZE, MAX_SEQUENCE
 
 MAX_BODY = 1_000_000
 SECURITY_HEADERS = {
@@ -128,6 +128,38 @@ def handle_api(service: CommService, method: str, path: str, query: dict,
             return _json(400, {"ok": False, "error": "BODY_NOT_OBJECT"})
 
     try:
+        if method == "GET" and path == "/api/inbox-page":
+            # Reject ambiguous repeated parameters, unknown fields, non-integer
+            # values and out-of-range cursors before selecting any data.
+            if (set(query) - {"recipient", "limit", "after_sequence", "through_sequence"}
+                    or any(not isinstance(v, list) or len(v) != 1 for v in query.values())):
+                return _json(400, {"ok": False, "error": "BAD_PAGE_QUERY"})
+            recipient = (query.get("recipient") or [""])[0]
+            if not need("read") and "read_all" not in scopes:
+                return _json(403, {"ok": False, "error": "FORBIDDEN"})
+            if not ({"admin", "read_all"} & scopes) and agent_id != recipient:
+                return _json(403, {"ok": False, "error": "FORBIDDEN_RECIPIENT"})
+
+            def page_int(key, default, maximum):
+                if key not in query:
+                    return default
+                raw = query[key][0]
+                if (not isinstance(raw, str) or not raw.isascii() or not raw.isdecimal()
+                        or len(raw) > 19):
+                    raise ServiceError("invalid inbox page bounds")
+                val = int(raw)
+                if val > maximum:
+                    raise ServiceError("invalid inbox page bounds")
+                return val
+
+            page = service.inbox_page(
+                recipient, limit=page_int("limit", MAX_INBOX_PAGE_SIZE, MAX_INBOX_PAGE_SIZE),
+                after_sequence=page_int("after_sequence", 0, MAX_SEQUENCE),
+                through_sequence=page_int("through_sequence", None, MAX_SEQUENCE))
+            res = _json(200, {"ok": True, **page})
+            if len(res[2]) > MAX_INBOX_PAGE_BYTES:
+                return _json(500, {"ok": False, "error": "PAGE_SIZE_LIMIT"})
+            return res
         if method == "GET" and path == "/api/inbox":
             recipient = (query.get("recipient") or [""])[0]
             if not need("read", own_id=None):
@@ -157,7 +189,11 @@ def handle_api(service: CommService, method: str, path: str, query: dict,
             return _json(200, {"ok": True, **service.sync(recipient, since)})
         if method == "GET" and path.startswith("/api/message/"):
             mid = path[len("/api/message/"):]
-            row = service.get(mid)
+            if not ({"read", "read_all"} & scopes):
+                return _json(403, {"ok": False, "error": "FORBIDDEN"})
+            allowed, row = service.get_scoped(mid, agent_id, read_all="read_all" in scopes)
+            if not allowed:
+                return _json(403, {"ok": False, "error": "FORBIDDEN"})
             if row is None:
                 return _json(404, {"ok": False, "error": "NOT_FOUND"})
             if "read_all" not in scopes and agent_id != row.get("recipient"):
@@ -231,7 +267,7 @@ def make_server(host: str, port: int, service: CommService, token: str | None,
             bearer = auth[7:] if auth.startswith("Bearer ") else None
             with api_lock:
                 status, headers, payload = handle_api(
-                    service, method, parsed.path, parse_qs(parsed.query), raw, bearer, token, web_dir, rate_limiter)
+                    service, method, parsed.path, parse_qs(parsed.query, keep_blank_values=True), raw, bearer, token, web_dir, rate_limiter)
             self.send_response(status)
             for k, v in headers.items():
                 self.send_header(k, v)
