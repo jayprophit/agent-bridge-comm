@@ -109,9 +109,9 @@ class RecoveryTests(unittest.TestCase):
             con.commit(); con.close()
             svc = CommService(p, secret="s")
             try:
-                self.assertEqual(svc.health()["schema_version"], 4)
+                self.assertEqual(svc.health()["schema_version"], 5)
                 cols = {r["name"] for r in svc._conn.execute("PRAGMA table_info(messages)")}
-                self.assertTrue({"key_id", "expires_at", "lease_owner", "lease_until"} <= cols)
+                self.assertTrue({"key_id", "expires_at", "lease_owner", "lease_until", "lease_id"} <= cols)
                 self.assertIsNotNone(svc.get("old-1"))
                 self.assertEqual(svc.deliver_pending()["delivered"], 1)
             finally: svc.close()

@@ -87,6 +87,7 @@ def main():
                 raise RuntimeError("server did not become ready")
             st, data = call(base + "/api/health", context=ctx)
             check("https_health_verified_cert", st == 200 and data.get("ok"), data)
+            check("delivery_schema_v5", st == 200 and data.get("service", {}).get("schema_version") == 5, st)
             # invalid CA rejected
             try:
                 call(base + "/api/health", context=ssl.create_default_context())
@@ -122,6 +123,14 @@ def main():
             check("v2_signed_metadata", st == 200 and vr.get("signature_valid") is True
                   and vr.get("message", {}).get("signature_version") == 2
                   and vr.get("message", {}).get("expires_at") == v2["expires_at"], st)
+            st_delivery, delta = call(base + "/api/deliver", "POST", {}, token=token, context=ctx)
+            st_row, delivered_row = call(base + "/api/message/live-v2", token=token, context=ctx)
+            delivered_message = delivered_row.get("message", {})
+            check("delivery_lease_fields_cleared", st_delivery == 200 and delta.get("delivered", 0) >= 1
+                  and st_row == 200 and delivered_message.get("status") == "delivered"
+                  and delivered_message.get("lease_owner") is None
+                  and delivered_message.get("lease_until") is None and "lease_id" not in delivered_message
+                  and delivered_row.get("signature_valid") is True, st_row)
             st, changed = call(base + "/api/messages", "POST", dict(v2, correlation_id="other"),
                                token=token, context=ctx)
             check("metadata_replay_conflict", st == 409 and changed.get("error") == "CONFLICT_REPLAY", st)

@@ -1,6 +1,6 @@
 {
  "unittest": {
-  "min_tests": 109,
+  "min_tests": 116,
   "max_failures": 0,
   "max_errors": 0,
   "allowed_skips": [
@@ -44,7 +44,9 @@
    "v2_ack_exact_signature",
    "bounded_inbox_page",
    "inbox_sweep_highwater",
-   "inbox_ambiguous_query_rejected"
+   "inbox_ambiguous_query_rejected",
+   "delivery_schema_v5",
+   "delivery_lease_fields_cleared"
   ]
  },
  "browser": {
@@ -93,7 +95,7 @@
    "result_survives_restart"
   ]
  },
- "min_tests": 109,
+ "min_tests": 116,
  "expected_modules": [
   "test_queue_audit",
   "test_queue_audit_v2",
@@ -109,7 +111,8 @@
   "test_comm_ws",
   "test_comm_a2a_mcp",
   "test_qualification_gate",
-  "test_comm_inbox_pagination"
+  "test_comm_inbox_pagination",
+  "test_comm_delivery_fencing"
  ],
  "mandatory_test_ids": [
   "test_comm_strict_boundary.StrictBoundaryTests.test_read_scope_and_identity",
@@ -126,6 +129,13 @@
   "test_comm_inbox_pagination.TestInboxPagination.test_fixed_highwater_defers_new_arrivals_until_next_sweep",
   "test_comm_inbox_pagination.TestInboxPagination.test_response_byte_bound_and_forward_progress",
   "test_comm_inbox_pagination.TestInboxPagination.test_scope_and_strict_query_parameters",
-  "test_comm_inbox_pagination.TestInboxPagination.test_unauthorised_get_does_not_decode_row"
+  "test_comm_inbox_pagination.TestInboxPagination.test_unauthorised_get_does_not_decode_row",
+  "test_comm_delivery_fencing.TestDeliveryFencing.test_ack_while_delivery_active_clears_lease_and_fences_stale_failure",
+  "test_comm_delivery_fencing.TestDeliveryFencing.test_callback_cannot_change_attempt_accounting",
+  "test_comm_delivery_fencing.TestDeliveryFencing.test_corrupt_delivery_row_does_not_abort_later_rows",
+  "test_comm_delivery_fencing.TestDeliveryFencing.test_expired_lease_cannot_commit_late_callback",
+  "test_comm_delivery_fencing.TestDeliveryFencing.test_expired_message_recovery_does_not_requeue_it",
+  "test_comm_delivery_fencing.TestDeliveryFencing.test_nonfinite_lease_and_recovery_time_rejected",
+  "test_comm_delivery_fencing.TestDeliveryFencing.test_reclaimed_same_worker_fences_stale_success_and_failure"
  ]
 }
