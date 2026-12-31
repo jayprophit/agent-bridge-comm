@@ -1,33 +1,141 @@
 {
  "unittest": {
-  "min_tests": 95,
+  "min_tests": 116,
   "max_failures": 0,
   "max_errors": 0,
   "allowed_skips": [
-   {"test_suffix": "CryptoUnavailableTests.test_provider_unavailable_fails_closed",
+   {
+    "test_suffix": "CryptoUnavailableTests.test_provider_unavailable_fails_closed",
     "reason_contains": "provider installed",
-    "justification": "This test exercises the absent-provider path; on the runner cryptography is installed so it must skip. Fail-closed behaviour is still covered by test_require_encryption_fails_closed_without_provider."}
+    "justification": "This test exercises the absent-provider path; on the runner cryptography is installed so it must skip. Fail-closed behaviour is still covered by test_require_encryption_fails_closed_without_provider."
+   }
   ]
  },
  "live": {
   "required_checks": [
-   "server_started_https", "https_health_verified_cert", "untrusted_certificate_rejected",
-   "hostname_mismatch_rejected", "unauthenticated_write_rejected", "authenticated_send",
-   "duplicate_idempotent", "replay_conflict_rejected", "inbox_lists_message", "acknowledge",
-   "concurrent_http_clients", "browser_dashboard", "server_restart_ready",
-   "persistence_after_restart", "signature_valid_after_restart", "inbox_survives_restart",
-   "encrypted_server_ready", "encrypted_health_provider", "encrypted_send",
-   "encrypted_roundtrip", "plaintext_not_stored", "plaintext_absent_from_db_file",
-   "v2_expiring_send", "v2_signed_metadata", "metadata_replay_conflict",
-   "duplicate_json_rejected", "v2_signature_survives_restart",
-   "v2_ack_requires_signature", "v2_ack_exact_signature",
-   "bounded_inbox_page", "inbox_sweep_highwater", "inbox_ambiguous_query_rejected", "delivery_schema_v5", "delivery_lease_fields_cleared"
+   "server_started_https",
+   "https_health_verified_cert",
+   "untrusted_certificate_rejected",
+   "hostname_mismatch_rejected",
+   "unauthenticated_write_rejected",
+   "authenticated_send",
+   "duplicate_idempotent",
+   "replay_conflict_rejected",
+   "inbox_lists_message",
+   "acknowledge",
+   "concurrent_http_clients",
+   "browser_dashboard",
+   "server_restart_ready",
+   "persistence_after_restart",
+   "signature_valid_after_restart",
+   "inbox_survives_restart",
+   "encrypted_server_ready",
+   "encrypted_health_provider",
+   "encrypted_send",
+   "encrypted_roundtrip",
+   "plaintext_not_stored",
+   "plaintext_absent_from_db_file",
+   "v2_expiring_send",
+   "v2_signed_metadata",
+   "metadata_replay_conflict",
+   "duplicate_json_rejected",
+   "v2_signature_survives_restart",
+   "v2_ack_requires_signature",
+   "v2_ack_exact_signature",
+   "bounded_inbox_page",
+   "inbox_sweep_highwater",
+   "inbox_ambiguous_query_rejected",
+   "delivery_schema_v5",
+   "delivery_lease_fields_cleared"
   ]
  },
- "browser": {"require_ok": true, "require_message_visible": true, "forbid_overflow": true, "require_no_page_errors": true},
- "dependencies": {"cryptography": "51.0.1", "playwright": "1.66.1"},
+ "browser": {
+  "require_ok": true,
+  "require_message_visible": true,
+  "forbid_overflow": true,
+  "require_no_page_errors": true
+ },
+ "dependencies": {
+  "cryptography": "51.0.1",
+  "playwright": "1.66.1"
+ },
  "secret_patterns": [
-  "ghp_[A-Za-z0-9]{20,}", "github_pat_[A-Za-z0-9_]{20,}", "sk-[A-Za-z0-9]{20,}",
-  "BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY", "run-token-[0-9a-f]{6,}", "signing-secret-[0-9a-f]{6,}"
+  "ghp_[A-Za-z0-9]{20,}",
+  "github_pat_[A-Za-z0-9_]{20,}",
+  "sk-[A-Za-z0-9]{20,}",
+  "BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY",
+  "run-token-[0-9a-f]{6,}",
+  "signing-secret-[0-9a-f]{6,}"
+ ],
+ "supervision": {
+  "required_checks": [
+   "supervisor_ready",
+   "worker_health_present",
+   "automatic_delivery_worker",
+   "scheduled_backup_created",
+   "supervisor_restart_after_child_kill",
+   "persistence_after_supervisor_restart",
+   "graceful_shutdown_supervisor"
+  ]
+ },
+ "runtime_integration": {
+  "required_checks": [
+   "runtime_server_ready",
+   "request_message_published",
+   "authenticated_message_received",
+   "sender_authority_enforced",
+   "real_bounded_task_executed",
+   "evidence_digest_recorded",
+   "signature_bound_acknowledgement",
+   "result_published",
+   "duplicate_result_suppressed",
+   "duplicate_delivery_no_reexecution",
+   "runtime_server_restarted",
+   "restart_duplicate_no_reexecution",
+   "result_survives_restart"
+  ]
+ },
+ "min_tests": 116,
+ "expected_modules": [
+  "test_queue_audit",
+  "test_queue_audit_v2",
+  "test_comm_service",
+  "test_comm_http",
+  "test_comm_security",
+  "test_comm_recovery",
+  "test_comm_crypto",
+  "test_comm_workers",
+  "test_comm_strict_boundary",
+  "test_comm_adapters",
+  "test_comm_transports",
+  "test_comm_ws",
+  "test_comm_a2a_mcp",
+  "test_qualification_gate",
+  "test_comm_inbox_pagination",
+  "test_comm_delivery_fencing"
+ ],
+ "mandatory_test_ids": [
+  "test_comm_strict_boundary.StrictBoundaryTests.test_read_scope_and_identity",
+  "test_comm_strict_boundary.StrictBoundaryTests.test_strict_json_and_typed_fields",
+  "test_comm_http.HttpTests.test_api_requires_token",
+  "test_comm_http.HttpTests.test_send_list_ack_flow",
+  "test_comm_security.SecurityTests.test_http_agent_isolation_and_scopes",
+  "test_comm_security.SecurityTests.test_audit_chain_detects_tampering",
+  "test_comm_recovery.RecoveryTests.test_execution_reconciliation_blocks_blind_rerun",
+  "test_comm_workers.WorkerTests.test_startup_recovery_requeues_abandoned_lease",
+  "test_qualification_gate.GateTests.test_negative_control_rejects_every_injected_failure",
+  "test_comm_inbox_pagination.TestInboxPagination.test_acked_expired_other_recipients_excluded",
+  "test_comm_inbox_pagination.TestInboxPagination.test_corrupt_row_held_marker_allows_later_valid_row",
+  "test_comm_inbox_pagination.TestInboxPagination.test_fixed_highwater_defers_new_arrivals_until_next_sweep",
+  "test_comm_inbox_pagination.TestInboxPagination.test_response_byte_bound_and_forward_progress",
+  "test_comm_inbox_pagination.TestInboxPagination.test_scope_and_strict_query_parameters",
+  "test_comm_inbox_pagination.TestInboxPagination.test_unauthorised_get_does_not_decode_row",
+  "test_comm_delivery_fencing.TestDeliveryFencing.test_ack_while_delivery_active_clears_lease_and_fences_stale_failure",
+  "test_comm_delivery_fencing.TestDeliveryFencing.test_callback_cannot_change_attempt_accounting",
+  "test_comm_delivery_fencing.TestDeliveryFencing.test_corrupt_delivery_row_does_not_abort_later_rows",
+  "test_comm_delivery_fencing.TestDeliveryFencing.test_expired_lease_cannot_commit_late_callback",
+  "test_comm_delivery_fencing.TestDeliveryFencing.test_expired_message_recovery_does_not_requeue_it",
+  "test_comm_delivery_fencing.TestDeliveryFencing.test_nonfinite_lease_and_recovery_time_rejected",
+  "test_comm_delivery_fencing.TestDeliveryFencing.test_reclaimed_same_worker_fences_stale_success_and_failure"
  ]
 }

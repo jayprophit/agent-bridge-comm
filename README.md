@@ -72,6 +72,10 @@ Python standard-library backend + SQLite durable store + JSON HTTP API + vanilla
 - One-command test run: `python3 -m unittest test_queue_audit test_queue_audit_v2 test_comm_service test_comm_http`
 - Documentation and honest security limits (HMAC signing; encryption not implemented in stdlib): [`docs/FULL_STACK_BUILD.md`](docs/FULL_STACK_BUILD.md)
 
+## Related repositories
+
+- [`jayprophit/hive-mind`](https://github.com/jayprophit/hive-mind) — shared agent communication bridge and local-first REA stack.
+
 ## Licence
 
 Copyright © 2026 Jonathan Powell.

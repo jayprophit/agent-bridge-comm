@@ -261,7 +261,7 @@
    "batch": "B11",
    "title": "Project integration: Hive Mind",
    "owner_repository": "jayprophit/agent-bridge-comm",
-   "source": "hive-mind-rea-template PR #1",
+   "source": "jayprophit/hive-mind PR #1",
    "interface": "Federation protocol_version enforcement",
    "dependencies": "Hive Mind PR #1",
    "status": "partial_unmerged",

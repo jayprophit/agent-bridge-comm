@@ -482,21 +482,21 @@ class CommService:
                         raise ServiceError("ENCRYPTION_FAILED: " + str(e)[:60]) from None
                     payload_enc = canonical(enc)
                     stored_payload = "null"
-                self._conn.execute(
+                cur = self._conn.execute(
                     """INSERT INTO messages(message_id,dedupe_key,sender,recipient,act,payload,payload_enc,
                        payload_digest,signature,key_id,correlation_id,reply_to,status,expires_at,created_at,updated_at,signature_version)
                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?,?)""",
                     (message_id, dedupe_key, sender, recipient, act, stored_payload, payload_enc,
                      pdigest, sig, self.active_key_id, correlation_id, reply_to, expires_at, now, now, version))
+                sequence = cur.lastrowid
                 self._audit_tx("message_queued", {"message_id": message_id, "sender": sender,
                                                   "recipient": recipient, "act": act})
                 self._conn.execute("COMMIT")
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
-        row = self._conn.execute("SELECT sequence FROM messages WHERE message_id=?", (message_id,)).fetchone()
         return {"ok": True, "duplicate": False, "message_id": message_id,
-                "sequence": row["sequence"], "status": "queued",
+                "sequence": sequence, "status": "queued",
                 "signature_version": version, "expires_at": expires_at}
 
     def deliver_pending(self, adapter: Callable[[dict[str, Any]], Any] | None = None,
@@ -699,7 +699,7 @@ class CommService:
             row = self._conn.execute("SELECT * FROM messages WHERE message_id=?", (message_id,)).fetchone()
             if row is None:
                 return True, None
-            if not read_all and reader not in (row["sender"], row["recipient"]):
+            if not read_all and reader != row["recipient"]:
                 return False, None
             return True, self._row(row)
 
