@@ -1,5 +1,6 @@
-import json, os, tempfile, unittest
-from qualification.qualification_gate import evaluate, negative_control, write_fixture
+import gc, os, tempfile, unittest, warnings
+from pathlib import Path
+from qualification.qualification_gate import _write_json, evaluate, negative_control, write_fixture
 
 class GateTests(unittest.TestCase):
     def test_good_fixture_passes(self):
@@ -24,18 +25,24 @@ class GateTests(unittest.TestCase):
     def test_unexpected_skip_rejected(self):
         with tempfile.TemporaryDirectory() as d:
             m = write_fixture(d)
-            json.dump({"tests_run": 2, "failures": 0, "errors": 0, "ok": True,
-                       "skipped": [{"test": "x.other", "reason": "because"}]},
-                      open(os.path.join(d, "unittest-results.json"), "w"))
+            _write_json({"tests_run": 2, "failures": 0, "errors": 0, "ok": True,
+                       "skipped": [{"test": "x.other", "reason": "because"}]}, Path(d, "unittest-results.json"))
             res = evaluate(d, m)
             self.assertFalse(res["ok"]); self.assertTrue(any("SKIP" in f for f in res["failures"]))
     def test_secret_leak_rejected(self):
         with tempfile.TemporaryDirectory() as d:
             m = write_fixture(d)
-            open(os.path.join(d, "leak.txt"), "w").write("sk-" + "A" * 24)
+            Path(d, "leak.txt").write_text("sk-" + "A" * 24, encoding="utf-8")
             self.assertFalse(evaluate(d, m)["ok"])
     def test_negative_control_rejects_every_injected_failure(self):
-        nc = negative_control()
+        # Collect earlier tests outside this check so it measures only the gate.
+        gc.collect()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            nc = negative_control()
+            gc.collect()
+        leaks = [str(w.message) for w in caught if issubclass(w.category, ResourceWarning)]
+        self.assertEqual(leaks, [])
         self.assertTrue(nc["ok"], nc)
         self.assertGreaterEqual(len(nc["cases"]), 8)
 

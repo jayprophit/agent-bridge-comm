@@ -2,6 +2,19 @@
 """Machine-readable qualification gate. Rejects incomplete/failing/unjustified evidence."""
 import argparse, hashlib, json, os, re, shutil, sys, tempfile
 
+from pathlib import Path
+
+
+def _read_json(path):
+    with open(path, encoding="utf-8") as stream:
+        return json.load(stream)
+
+
+def _write_json(value, path):
+    with path.open("w", encoding="utf-8") as stream:
+        json.dump(value, stream)
+
+
 def sha256(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -17,7 +30,7 @@ def evaluate(evidence_dir, manifest):
     if not os.path.isfile(up):
         failures.append("MISSING_UNITTEST_RESULTS")
     else:
-        try: u = json.load(open(up))
+        try: u = _read_json(up)
         except Exception: u = None; failures.append("BAD_UNITTEST_RESULTS_JSON")
         if isinstance(u, dict):
             cfg = manifest["unittest"]
@@ -55,7 +68,7 @@ def evaluate(evidence_dir, manifest):
     if not os.path.isfile(lp):
         failures.append("MISSING_LIVE_RESULTS")
     else:
-        try: lv = json.load(open(lp))
+        try: lv = _read_json(lp)
         except Exception: lv = None; failures.append("BAD_LIVE_JSON")
         if isinstance(lv, dict):
             need(lv.get("ok") is True, "LIVE_NOT_OK")
@@ -71,7 +84,7 @@ def evaluate(evidence_dir, manifest):
         if not os.path.isfile(sp):
             failures.append("MISSING_SUPERVISION_RESULTS")
         else:
-            try: sv = json.load(open(sp))
+            try: sv = _read_json(sp)
             except Exception: sv = None; failures.append("BAD_SUPERVISION_JSON")
             if isinstance(sv, dict):
                 need(sv.get("ok") is True, "SUPERVISION_NOT_OK")
@@ -87,7 +100,7 @@ def evaluate(evidence_dir, manifest):
         if not os.path.isfile(rp):
             failures.append("MISSING_RUNTIME_INTEGRATION_RESULTS")
         else:
-            try: rv = json.load(open(rp))
+            try: rv = _read_json(rp)
             except Exception: rv = None; failures.append("BAD_RUNTIME_INTEGRATION_JSON")
             if isinstance(rv, dict):
                 need(rv.get("ok") is True, "RUNTIME_INTEGRATION_NOT_OK")
@@ -102,7 +115,7 @@ def evaluate(evidence_dir, manifest):
     if not os.path.isfile(bp):
         failures.append("MISSING_BROWSER_JSON")
     else:
-        try: br = json.load(open(bp))
+        try: br = _read_json(bp)
         except Exception: br = None; failures.append("BAD_BROWSER_JSON")
         if isinstance(br, dict):
             need(br.get("ok") is True, "BROWSER_NOT_OK")
@@ -114,7 +127,7 @@ def evaluate(evidence_dir, manifest):
     if not os.path.isfile(fp):
         failures.append("MISSING_PIP_FREEZE")
     else:
-        lines = {ln.strip() for ln in open(fp) if ln.strip()}
+        lines = {ln.strip() for ln in Path(fp).read_text(encoding="utf-8").splitlines() if ln.strip()}
         for dep, ver in manifest["dependencies"].items():
             if f"{dep}=={ver}" not in lines:
                 failures.append(f"DEPENDENCY_VERSION_MISMATCH:{dep}!={ver}")
@@ -124,7 +137,7 @@ def evaluate(evidence_dir, manifest):
         for name in files:
             if name.endswith((".png", ".sqlite3", ".zip", ".pyc")) or name in {"gate_result.json", "gate.log", "negative_control.json", "negative_control.log"}: continue
             p = os.path.join(root, name)
-            try: text = open(p, encoding="utf-8", errors="replace").read()
+            try: text = Path(p).read_text(encoding="utf-8", errors="replace")
             except Exception: continue
             for label, rx in pats:
                 if rx.search(text):
@@ -147,38 +160,33 @@ def write_fixture(d):
          "runtime_integration": {"required_checks": ["rt"]},
          "mandatory_test_ids": ["mod.t2"], "expected_modules": ["mod"],
          "browser": {}, "secret_patterns": ["sk-[A-Za-z0-9]{20,}"]}
-    json.dump({"tests_run": 2, "failures": 0, "errors": 0, "ok": True,
+    _write_json({"tests_run": 2, "failures": 0, "errors": 0, "ok": True,
                "skipped": [{"test": "mod.x.skip", "reason": "provider installed on runner"}],
                "tests": [{"id": "mod.x.skip", "status": "skipped"}, {"id": "mod.t2", "status": "passed"}],
-               "duplicates": [], "load_errors": []},
-              open(os.path.join(d, "unittest-results.json"), "w"))
-    json.dump({"ok": True, "total": 2, "passed": 2,
-               "results": [{"check": "a", "ok": True}, {"check": "b", "ok": True}]},
-              open(os.path.join(d, "live_qualification.json"), "w"))
-    json.dump({"ok": True, "message_visible": True, "horizontal_overflow": False, "page_errors": []},
-              open(os.path.join(d, "browser.json"), "w"))
-    json.dump({"ok": True, "total": 1, "passed": 1, "results": [{"check": "sup", "ok": True}]},
-              open(os.path.join(d, "supervision.json"), "w"))
-    json.dump({"ok": True, "total": 1, "passed": 1, "results": [{"check": "rt", "ok": True}]},
-              open(os.path.join(d, "runtime_integration.json"), "w"))
-    open(os.path.join(d, "pip-freeze.txt"), "w").write("cryptography==1.0\n")
+               "duplicates": [], "load_errors": []}, Path(d, "unittest-results.json"))
+    _write_json({"ok": True, "total": 2, "passed": 2,
+               "results": [{"check": "a", "ok": True}, {"check": "b", "ok": True}]}, Path(d, "live_qualification.json"))
+    _write_json({"ok": True, "message_visible": True, "horizontal_overflow": False, "page_errors": []}, Path(d, "browser.json"))
+    _write_json({"ok": True, "total": 1, "passed": 1, "results": [{"check": "sup", "ok": True}]}, Path(d, "supervision.json"))
+    _write_json({"ok": True, "total": 1, "passed": 1, "results": [{"check": "rt", "ok": True}]}, Path(d, "runtime_integration.json"))
+    Path(d, "pip-freeze.txt").write_text("cryptography==1.0\n", encoding="utf-8")
     return m
 
 def negative_control():
     """Inject one failure at a time; gate must reject every mutation."""
     results = []
     mutations = {
-        "missing_mandatory_test": lambda d, m: json.dump({"tests_run": 2, "failures": 0, "errors": 0, "ok": True, "skipped": [], "tests": [{"id": "mod.other", "status": "passed"}], "duplicates": []}, open(os.path.join(d, "unittest-results.json"), "w")),
-        "unit_failure": lambda d, m: json.dump({"tests_run": 2, "failures": 1, "errors": 0, "ok": False, "skipped": []}, open(os.path.join(d, "unittest-results.json"), "w")),
-        "unit_too_few_tests": lambda d, m: json.dump({"tests_run": 1, "failures": 0, "errors": 0, "ok": True, "skipped": []}, open(os.path.join(d, "unittest-results.json"), "w")),
-        "unexpected_skip": lambda d, m: json.dump({"tests_run": 2, "failures": 0, "errors": 0, "ok": True, "skipped": [{"test": "mod.other.skip", "reason": "whatever"}]}, open(os.path.join(d, "unittest-results.json"), "w")),
-        "missing_live_check": lambda d, m: json.dump({"ok": True, "total": 1, "passed": 1, "results": [{"check": "a", "ok": True}]}, open(os.path.join(d, "live_qualification.json"), "w")),
-        "failed_live_check": lambda d, m: json.dump({"ok": True, "total": 2, "passed": 2, "results": [{"check": "a", "ok": True}, {"check": "b", "ok": False}]}, open(os.path.join(d, "live_qualification.json"), "w")),
-        "browser_overflow": lambda d, m: json.dump({"ok": True, "message_visible": True, "horizontal_overflow": True, "page_errors": []}, open(os.path.join(d, "browser.json"), "w")),
-        "supervision_restart_failed": lambda d, m: json.dump({"ok": False, "total": 1, "passed": 0, "results": [{"check": "sup", "ok": False}]}, open(os.path.join(d, "supervision.json"), "w")),
-        "runtime_duplicate_executed": lambda d, m: json.dump({"ok": False, "total": 1, "passed": 0, "results": [{"check": "rt", "ok": False}]}, open(os.path.join(d, "runtime_integration.json"), "w")),
-        "wrong_dependency": lambda d, m: open(os.path.join(d, "pip-freeze.txt"), "w").write("cryptography==9.9\n"),
-        "secret_leak": lambda d, m: open(os.path.join(d, "leak.txt"), "w").write("sk-" + "A" * 24),
+        "missing_mandatory_test": lambda d, m: _write_json({"tests_run": 2, "failures": 0, "errors": 0, "ok": True, "skipped": [], "tests": [{"id": "mod.other", "status": "passed"}], "duplicates": []}, Path(d, "unittest-results.json")),
+        "unit_failure": lambda d, m: _write_json({"tests_run": 2, "failures": 1, "errors": 0, "ok": False, "skipped": []}, Path(d, "unittest-results.json")),
+        "unit_too_few_tests": lambda d, m: _write_json({"tests_run": 1, "failures": 0, "errors": 0, "ok": True, "skipped": []}, Path(d, "unittest-results.json")),
+        "unexpected_skip": lambda d, m: _write_json({"tests_run": 2, "failures": 0, "errors": 0, "ok": True, "skipped": [{"test": "mod.other.skip", "reason": "whatever"}]}, Path(d, "unittest-results.json")),
+        "missing_live_check": lambda d, m: _write_json({"ok": True, "total": 1, "passed": 1, "results": [{"check": "a", "ok": True}]}, Path(d, "live_qualification.json")),
+        "failed_live_check": lambda d, m: _write_json({"ok": True, "total": 2, "passed": 2, "results": [{"check": "a", "ok": True}, {"check": "b", "ok": False}]}, Path(d, "live_qualification.json")),
+        "browser_overflow": lambda d, m: _write_json({"ok": True, "message_visible": True, "horizontal_overflow": True, "page_errors": []}, Path(d, "browser.json")),
+        "supervision_restart_failed": lambda d, m: _write_json({"ok": False, "total": 1, "passed": 0, "results": [{"check": "sup", "ok": False}]}, Path(d, "supervision.json")),
+        "runtime_duplicate_executed": lambda d, m: _write_json({"ok": False, "total": 1, "passed": 0, "results": [{"check": "rt", "ok": False}]}, Path(d, "runtime_integration.json")),
+        "wrong_dependency": lambda d, m: Path(d, "pip-freeze.txt").write_text("cryptography==9.9\n", encoding="utf-8"),
+        "secret_leak": lambda d, m: Path(d, "leak.txt").write_text("sk-" + "A" * 24, encoding="utf-8"),
     }
     for name, mutate in mutations.items():
         with tempfile.TemporaryDirectory() as td:
@@ -205,7 +213,7 @@ def main(argv=None):
         with open(os.path.join(args.evidence, "negative_control.json"), "w") as f: json.dump(nc, f, indent=1)
         print(json.dumps(nc, indent=1))
         return 0 if nc["ok"] else 1
-    manifest = json.load(open(args.manifest))
+    manifest = _read_json(args.manifest)
     result = evaluate(args.evidence, manifest)
     os.makedirs(args.evidence, exist_ok=True)
     with open(os.path.join(args.evidence, "gate_result.json"), "w") as f: json.dump(result, f, indent=1)
