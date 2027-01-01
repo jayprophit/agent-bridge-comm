@@ -1,4 +1,5 @@
 """Synthetic execution-generation fencing and acceptance state boundaries."""
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -90,7 +91,7 @@ class TestExecutionFencing(unittest.TestCase):
 
     def test_schema5_legacy_records_preserved_but_not_false_current_claims(self):
         path=str(Path(self.temp.name)/"legacy5.db")
-        with sqlite3.connect(path) as conn:
+        with closing(sqlite3.connect(path)) as conn, conn:
             conn.executescript("""
                 CREATE TABLE schema_version(version INTEGER NOT NULL);
                 INSERT INTO schema_version VALUES(5);

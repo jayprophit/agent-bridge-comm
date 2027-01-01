@@ -35,6 +35,8 @@ class GateTests(unittest.TestCase):
             Path(d, "leak.txt").write_text("sk-" + "A" * 24, encoding="utf-8")
             self.assertFalse(evaluate(d, m)["ok"])
     def test_negative_control_rejects_every_injected_failure(self):
+        # Collect earlier tests outside this check so it measures only the gate.
+        gc.collect()
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always", ResourceWarning)
             nc = negative_control()
